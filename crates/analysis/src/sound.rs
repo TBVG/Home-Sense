@@ -12,16 +12,7 @@ use storage::Echo;
 
 const MIN_WALL_M: f32 = 0.3; // closer than this is the laptop itself / table surface
 const MAX_WALL_M: f32 = 8.0;
-const POOL: usize = 4;
-
-fn pooled(profile: &[f32], m_per_bin: f32, lo_m: f32, hi_m: f32) -> Vec<f32> {
-    let lo = (lo_m / m_per_bin).ceil() as usize;
-    let hi = ((hi_m / m_per_bin) as usize).min(profile.len());
-    if hi <= lo + POOL {
-        return vec![];
-    }
-    profile[lo..hi].chunks_exact(POOL).map(|c| c.iter().sum::<f32>() / POOL as f32).collect()
-}
+const POOL: usize = 12;
 
 /// Echo peaks (distance of reflecting surface from the laptop) from an averaged profile.
 /// Direction is unknown with one speaker and one microphone.
@@ -109,8 +100,15 @@ pub enum SoundMotion {
     Moving(f32, f32),
 }
 
+/// Motion detection on the complex echo (I, Q), not just its strength.
+///
+/// A still room has a fixed complex echo at every distance. A mover changes the echo's phase and size, so the
+/// distance between the current complex value and the learned background grows even when the strength alone
+/// barely changes (the weakness of strength-only detection). Evidence is averaged over about 10 frames and
+/// the threshold is set from the room's own quiet noise.
 pub struct MotionDetector {
-    mu: Vec<f32>,
+    /// Learned background per pooled distance bin (complex).
+    mu: Vec<(f32, f32)>,
     dev: Vec<f32>,
     acc: Vec<f32>,
     frames: usize,
@@ -125,6 +123,8 @@ pub struct MotionDetector {
 const WARMUP_FRAMES: usize = 100;
 const SCORE_WIN: usize = 16;
 const MOVE_SCORE: f32 = 2.0;
+/// Centre of the 18-20 kHz chirp. The echo's phase advances by 2*pi*CARRIER_HZ/fs for every distance bin.
+const CARRIER_HZ: f32 = 19_000.0;
 
 impl MotionDetector {
     pub fn new() -> Self {
@@ -136,29 +136,52 @@ impl MotionDetector {
         self.mover
     }
 
-    pub fn update(&mut self, profile: &[f32], m_per_bin: f32, period_s: f32) -> SoundMotion {
+    /// `iq` is the complex echo profile referenced to the direct path (index 0), as given by the audio crate.
+    ///
+    /// Neighbouring distance bins are added *coherently*: the known carrier phase step between bins is removed first,
+    /// so a reflection from one object adds up in phase while the noise does not (about 6 dB better than averaging
+    /// strengths). The learned background is also complex, so a mover is seen as a change in phase and size.
+    pub fn update(&mut self, iq: &[(f32, f32)], m_per_bin: f32, period_s: f32) -> SoundMotion {
         self.mover = None;
-        let x = pooled(profile, m_per_bin, MIN_WALL_M, 6.0);
-        if x.is_empty() {
+        let lo = (MIN_WALL_M / m_per_bin).ceil() as usize;
+        let hi = ((6.0 / m_per_bin) as usize).min(iq.len());
+        if hi <= lo + POOL {
             return SoundMotion::Unknown("echo profile too short".into());
         }
-        if self.mu.len() != x.len() {
-            self.mu = x.clone();
-            self.dev = vec![0.0; x.len()];
-            self.acc = vec![0.0; x.len()];
+        let np = (hi - lo) / POOL;
+        let fs = 343.0 / (2.0 * m_per_bin);
+        let step = std::f32::consts::TAU * CARRIER_HZ / fs;
+        let z: Vec<(f32, f32)> = (0..np)
+            .map(|p| {
+                let (mut re, mut im) = (0.0f32, 0.0f32);
+                for j in 0..POOL {
+                    let k = lo + p * POOL + j;
+                    let (c, sn) = ((step * k as f32).cos(), (step * k as f32).sin());
+                    // multiply by e^{-i step k}
+                    re += iq[k].0 * c + iq[k].1 * sn;
+                    im += iq[k].1 * c - iq[k].0 * sn;
+                }
+                (re, im)
+            })
+            .collect();
+        if self.mu.len() != np {
+            self.mu = z.clone();
+            self.dev = vec![0.0; np];
+            self.acc = vec![0.0; np];
             self.frames = 0;
             self.scores.clear();
         }
         self.frames += 1;
         let mut dsorted = self.dev.clone();
         let floor = 0.5 * median(&mut dsorted).unwrap_or(0.0);
-        let m: Vec<f32> = x.iter().enumerate().map(|(k, v)| (v - self.mu[k]).abs() / self.dev[k].max(floor).max(1e-9)).collect();
+        let d: Vec<f32> = (0..np).map(|k| (z[k].0 - self.mu[k].0).hypot(z[k].1 - self.mu[k].1)).collect();
+        let m: Vec<f32> = (0..np).map(|k| d[k] / self.dev[k].max(floor).max(1e-12)).collect();
         // Evidence per distance bin, averaged over about 10 frames. Noise averages down; a person who stays put does not.
-        for k in 0..x.len() {
+        for k in 0..np {
             self.acc[k] = 0.9 * self.acc[k] + 0.1 * m[k].min(20.0);
         }
         let score = self.acc.iter().copied().fold(0.0f32, f32::max);
-        if self.frames > 50 && self.frames <= WARMUP_FRAMES {
+        if self.frames > 60 && self.frames <= WARMUP_FRAMES {
             self.warm_max = self.warm_max.max(score);
         }
         let thr = MOVE_SCORE.max(1.3 * self.warm_max);
@@ -174,9 +197,11 @@ impl MotionDetector {
             self.rng_hist.clear();
         }
         if !moving_now {
-            for k in 0..x.len() {
-                self.dev[k] = 0.98 * self.dev[k] + 0.02 * (x[k] - self.mu[k]).abs();
-                self.mu[k] = 0.98 * self.mu[k] + 0.02 * x[k];
+            // a plain running average over the first frames, then a slow one, so the background is not just one noisy frame
+            let al = (1.0 / self.frames as f32).max(0.02);
+            for k in 0..np {
+                self.dev[k] = (1.0 - al) * self.dev[k] + al * d[k];
+                self.mu[k] = ((1.0 - al) * self.mu[k].0 + al * z[k].0, (1.0 - al) * self.mu[k].1 + al * z[k].1);
             }
         }
         if self.frames <= WARMUP_FRAMES {
@@ -411,7 +436,7 @@ fn demod(s: &[(f32, f32)]) -> Option<Vec<f32>> {
                 }
             }
             let swing = ang.iter().cloned().fold(f64::MIN, f64::max) - ang.iter().cloned().fold(f64::MAX, f64::min);
-            if r.is_finite() && swing >= 1.0 && r / res.max(1e-12) >= 4.0 {
+            if r.is_finite() && swing >= 1.0 && r / res.max(1e-12) >= 3.0 {
                 return Some(ang.iter().map(|a| *a as f32).collect());
             }
         }
@@ -522,5 +547,34 @@ mod tests {
         assert!((b - 15.0).abs() < 1.5, "breathing {b}");
         let (h, _) = v.heart.expect("heart");
         assert!((h - 72.0).abs() < 3.0, "heart {h}");
+    }
+
+    /// LOGIC CHECK (hand-made frames, never reaches the UI): a room whose complex echo only wobbles by a tiny fixed pattern
+    /// never reports motion; after 150 such frames a big complex change at one distance for 40 frames does.
+    #[test]
+    fn logic_check_complex_motion_detector() {
+        let mpb = 0.0036f32;
+        let n = (6.5 / mpb) as usize;
+        let quiet = |i: usize| -> Vec<(f32, f32)> { (0..n).map(|k| (1.0 + 0.001 * (((i * 7 + k * 13) % 5) as f32 - 2.0), 0.5 + 0.001 * (((i * 11 + k * 3) % 5) as f32 - 2.0))).collect() };
+        let mut d = MotionDetector::new();
+        let mut any_early = false;
+        for i in 0..150 {
+            if matches!(d.update(&quiet(i), mpb, 0.06), SoundMotion::Moving(..)) {
+                any_early = true;
+            }
+        }
+        assert!(!any_early);
+        let mut moving = false;
+        for i in 150..190 {
+            let mut f = quiet(i);
+            for k in 600..640 {
+                f[k].0 += if i % 2 == 0 { 0.5 } else { -0.5 };
+                f[k].1 += 0.3;
+            }
+            if matches!(d.update(&f, mpb, 0.06), SoundMotion::Moving(..)) {
+                moving = true;
+            }
+        }
+        assert!(moving);
     }
 }

@@ -22,6 +22,21 @@ impl WifiScanner for MacScanner {
     fn min_interval(&self) -> Duration {
         Duration::from_secs(10)
     }
+    fn link_sample(&mut self) -> Result<Option<Observation>, ScanError> {
+        unsafe {
+            let client = CWWiFiClient::sharedWiFiClient();
+            let iface = client.interface().ok_or(ScanError::NoAdapter)?;
+            let rssi = iface.rssiValue();
+            if rssi == 0 {
+                return Ok(None); // not associated
+            }
+            // macOS withholds the BSSID without Location permission; the link is still the same one, so give it a stable name
+            let bssid = iface.bssid().map(|s| s.to_string()).unwrap_or_else(|| "connected-network".to_string());
+            let now = SystemTime::now();
+            Ok(Some(Observation { bssid, ssid: iface.ssid().map(|s| s.to_string()), rssi_dbm: Some(rssi as i32), frequency_mhz: None, channel: None, age_ms: Some(0), stamp_ms: Some(unix_ms(now)), read_at: now }))
+        }
+    }
+
     fn scan(&mut self) -> Result<Vec<Observation>, ScanError> {
         unsafe {
             let client = CWWiFiClient::sharedWiFiClient();

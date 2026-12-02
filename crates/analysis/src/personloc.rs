@@ -33,6 +33,12 @@ const MIN_LINK_WEIGHT: f32 = 0.2;
 // BASE_SIGMA_M is the width of a link's likelihood corridor around the straight path, before extra uncertainty.
 
 pub fn estimate(laptop: (f32, f32), laptop_sigma: f32, fits: &[ApFit], weights: &HashMap<String, f32>, sound_range: Option<f32>, region: (f32, f32, f32, f32)) -> Option<Estimate> {
+    estimate_within(laptop, laptop_sigma, fits, weights, sound_range, region, None)
+}
+
+/// Same, but a person cannot be outside the mapped area: cells outside `allowed` (x0, x1, y0, y1) get no probability.
+/// With only a sound distance, this cuts the part of the ring that lies outside the home.
+pub fn estimate_within(laptop: (f32, f32), laptop_sigma: f32, fits: &[ApFit], weights: &HashMap<String, f32>, sound_range: Option<f32>, region: (f32, f32, f32, f32), allowed: Option<(f32, f32, f32, f32)>) -> Option<Estimate> {
     // One router often shows up as several networks (2.4 GHz, 5 GHz, guest). They are the same place, so they are
     // one source, not several: group fits whose positions are within 2 m and keep the strongest weight.
     let mut used: Vec<(&ApFit, f32)> = fits.iter().filter_map(|f| weights.get(&f.bssid).map(|w| (f, *w))).filter(|(_, w)| *w >= MIN_LINK_WEIGHT).collect();
@@ -64,6 +70,12 @@ pub fn estimate(laptop: (f32, f32), laptop_sigma: f32, fits: &[ApFit], weights: 
     for i in 0..nx {
         for j in 0..ny {
             let (x, y) = (region.0 + (i as f32 + 0.5) * CELL, region.2 + (j as f32 + 0.5) * CELL);
+            if let Some((a0, a1, b0, b1)) = allowed {
+                if x < a0 || x > a1 || y < b0 || y > b1 {
+                    raw.push((x, y, 0.0));
+                    continue;
+                }
+            }
             let dl = ((x - laptop.0).powi(2) + (y - laptop.1).powi(2)).sqrt();
             let w_part = if wifi_ok {
                 let mut s = 0.0;

@@ -59,6 +59,11 @@ pub trait WifiScanner: Send {
     fn min_interval(&self) -> Duration;
     /// Read current access points from the OS.
     fn scan(&mut self) -> Result<Vec<Observation>, ScanError>;
+    /// A quick reading of the signal from the router this computer is connected to. Unlike a scan it is not throttled,
+    /// so it can be taken about twice a second. `Ok(None)` when not connected or not supported.
+    fn link_sample(&mut self) -> Result<Option<Observation>, ScanError> {
+        Ok(None)
+    }
 }
 
 pub(crate) fn unix_ms(t: SystemTime) -> u64 {

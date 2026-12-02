@@ -2,7 +2,7 @@
 //! Stationary monitoring from live Wi-Fi: house-wide movement and lasting "something changed" shifts.
 //! Needs history before it says anything; until then it reports why it is unknown.
 
-use crate::{mean_std, median, wifi::LiveStore};
+use crate::{fast::FastStore, mean_std, median, wifi::LiveStore};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +31,10 @@ fn abs_diffs(s: &[(u64, f32)]) -> Vec<f32> {
 const MIN_USEFUL_RSSI_DBM: f32 = -88.0;
 /// Fewest usable networks needed to judge movement. Two is enough for a flat with a single router (2.4 and 5 GHz).
 const MIN_VOTERS: usize = 2;
+/// How many of the strongest links decide.
+const TOP_LINKS: usize = 4;
+/// A link counts as disturbed when its jumpiness is this many times its usual level (the alarm logic also needs several scans in a row).
+const DISTURBED_RATIO: f32 = 2.0;
 
 /// Link quality 0.1 (barely audible) to 1.0 (strong): strong links count for more than weak flickery ones.
 fn quality(mean_dbm: f32) -> f32 {
@@ -43,7 +47,8 @@ fn quality(mean_dbm: f32) -> f32 {
 /// where there is only one router of your own. At least two networks must be disturbed, never just one, to avoid
 /// reacting to a single network glitch.
 pub fn movement(store: &LiveStore, now_ms: u64) -> Movement {
-    let (mut flagged, mut voters, mut q_flagged, mut q_total) = (0, 0, 0.0f32, 0.0f32);
+    // (link quality, disturbed?) for every usable network
+    let mut votes: Vec<(f32, bool)> = vec![];
     for s in store.aps.values() {
         let recent: Vec<(u64, f32)> = s.samples.iter().copied().filter(|(t, _)| *t + RECENT_MS >= now_ms).collect();
         let base: Vec<(u64, f32)> = s.samples.iter().copied().filter(|(t, _)| *t + RECENT_MS < now_ms && *t + BASE_MS >= now_ms).collect();
@@ -57,19 +62,29 @@ pub fn movement(store: &LiveStore, now_ms: u64) -> Movement {
         }
         let a_recent = dr.iter().sum::<f32>() / dr.len() as f32;
         let a_base = median(&mut db).unwrap().max(QUANT_DB);
-        let q = quality(mean);
-        voters += 1;
-        q_total += q;
-        if a_recent >= 2.0 * a_base && a_recent >= 2.0 {
-            flagged += 1;
-            q_flagged += q;
-        }
+        votes.push((quality(mean), a_recent >= DISTURBED_RATIO * a_base && a_recent >= 2.0));
     }
-    if voters < MIN_VOTERS || q_total < 1.0 {
-        return Movement::Unknown(format!("learning this home's normal signal behaviour ({voters} usable networks have enough history, need {MIN_VOTERS})"));
+    if votes.len() < MIN_VOTERS || votes.iter().map(|v| v.0).sum::<f32>() < 1.0 {
+        return Movement::Unknown(format!("learning this home's normal signal behaviour ({} usable networks have enough history, need {MIN_VOTERS})", votes.len()));
     }
+    // only the strongest few links vote: many weak neighbours must not drown out your own router
+    votes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    votes.truncate(TOP_LINKS);
+    let (q_total, q_flagged): (f32, f32) = (votes.iter().map(|v| v.0).sum(), votes.iter().filter(|v| v.1).map(|v| v.0).sum());
+    let flagged = votes.iter().filter(|v| v.1).count();
     let frac = q_flagged / q_total;
     if flagged >= 2 && frac >= 0.4 { Movement::Moving(frac) } else { Movement::NoUnusualVariation(1.0 - frac) }
+}
+
+/// House-wide movement, using the fast reading of the connected router when it has learned enough, and the slower
+/// scan-based rule otherwise.
+pub fn movement_with_fast(store: &LiveStore, fast: &FastStore, now_ms: u64, z_flag: f32, rel_flag: f32) -> Movement {
+    let fe = fast.evidence_with(now_ms, z_flag, rel_flag);
+    if fe.usable {
+        if fe.flagged { Movement::Moving((fe.z / 8.0).clamp(0.5, 1.0)) } else { Movement::NoUnusualVariation(1.0) }
+    } else {
+        movement(store, now_ms)
+    }
 }
 
 #[derive(Default)]

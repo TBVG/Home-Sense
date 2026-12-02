@@ -71,6 +71,27 @@ impl WifiScanner for LinuxScanner {
         let dump = Self::run("iw", &["dev", &iface, "scan", "dump"])?;
         Ok(parse_scan_dump(&dump, SystemTime::now()))
     }
+
+    fn link_sample(&mut self) -> Result<Option<Observation>, ScanError> {
+        if self.iface.is_none() {
+            self.iface = Some(Self::find_iface()?);
+        }
+        let iface = self.iface.clone().unwrap();
+        let out = Command::new("iw").args(["dev", &iface, "link"]).output().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { ScanError::MissingTool("iw".into()) } else { ScanError::Backend(format!("iw: {e}")) }
+        })?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains("Not connected") {
+            return Ok(None);
+        }
+        let bssid = text.lines().find_map(|l| l.strip_prefix("Connected to ")).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+        let rssi = text.lines().find_map(|l| l.trim().strip_prefix("signal:")).and_then(|v| v.split_whitespace().next()).and_then(|n| n.parse::<f32>().ok());
+        let freq = text.lines().find_map(|l| l.trim().strip_prefix("freq:")).and_then(|v| v.trim().parse::<f32>().ok()).map(|f| f as u32);
+        let ssid = text.lines().find_map(|l| l.trim().strip_prefix("SSID:")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (Some(bssid), Some(rssi)) = (bssid, rssi) else { return Ok(None) };
+        let now = SystemTime::now();
+        Ok(Some(Observation { bssid, ssid, rssi_dbm: Some(rssi.round() as i32), frequency_mhz: freq, channel: freq.and_then(channel_from_freq), age_ms: Some(0), stamp_ms: Some(unix_ms(now)), read_at: now }))
+    }
 }
 
 /// Parse `iw dev <if> scan dump` output. Fields that are absent stay `None`.

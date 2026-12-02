@@ -7,7 +7,7 @@
 //! These numbers overlap between homes, so the app starts as "unknown" and only gives an answer after the user
 //! has taught it at least a few examples of two different kinds, and then only when the answer is clear.
 
-use storage::{MotionSample, WhoLabel};
+use storage::{MotionSample, MoverSample, WhoLabel};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Features {
@@ -84,6 +84,102 @@ pub fn classify(samples: &[MotionSample], f: &Features) -> Who {
     }
 }
 
+/// The app's answer and where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub who: Who,
+    /// "taught" (from your labels), "learned" (found from the movement sizes seen so far) or "assumed".
+    pub basis: &'static str,
+}
+
+const MIN_AUTO_SAMPLES: usize = 8;
+
+fn two_means(sizes: &[f32]) -> (f32, f32, usize, usize, f32) {
+    let mut v = sizes.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let (mut lo, mut hi) = (v[v.len() / 10], v[(v.len() * 9 / 10).min(v.len() - 1)]);
+    for _ in 0..12 {
+        let (mut sl, mut nl, mut sh, mut nh) = (0.0, 0, 0.0, 0);
+        for x in &v {
+            if (x - lo).abs() <= (x - hi).abs() {
+                sl += x;
+                nl += 1;
+            } else {
+                sh += x;
+                nh += 1;
+            }
+        }
+        if nl > 0 {
+            lo = sl / nl as f32;
+        }
+        if nh > 0 {
+            hi = sh / nh as f32;
+        }
+    }
+    let (mut ss, mut nl, mut nh) = (0.0f32, 0usize, 0usize);
+    for x in &v {
+        if (x - lo).abs() <= (x - hi).abs() {
+            ss += (x - lo).powi(2);
+            nl += 1;
+        } else {
+            ss += (x - hi).powi(2);
+            nh += 1;
+        }
+    }
+    (lo, hi, nl, nh, (ss / v.len() as f32).sqrt().max(1.0))
+}
+
+fn majority(labels: &[WhoLabel]) -> Option<WhoLabel> {
+    [WhoLabel::Person, WhoLabel::Pet, WhoLabel::Other].into_iter().map(|k| (k, labels.iter().filter(|l| **l == k).count())).filter(|(_, n)| *n > 0).max_by_key(|(_, n)| *n).map(|(k, _)| k)
+}
+
+fn as_who(k: WhoLabel, conf: f32) -> Who {
+    match k {
+        WhoLabel::Person => Who::Person(conf),
+        WhoLabel::Pet => Who::Pet(conf),
+        WhoLabel::Other => Who::Other(conf),
+    }
+}
+
+/// Person or pet, with no tapping needed.
+///
+/// 1. If you have taught it enough examples of two kinds, those win.
+/// 2. Otherwise the app looks at every movement it has seen on its own. If the echo sizes form two clear groups
+///    (a bigger and a smaller kind of mover) it names the bigger one "person" and the smaller one "pet". That
+///    is a guess from size, so its confidence is capped, and a label you give overrides it.
+/// 3. If everything it has seen is one size, it assumes people (with low confidence) until told otherwise.
+pub fn verdict(labeled: &[MotionSample], movers: &[MoverSample], f: &Features) -> Verdict {
+    let taught = classify(labeled, f);
+    if matches!(taught, Who::Person(_) | Who::Pet(_) | Who::Other(_)) {
+        return Verdict { who: taught, basis: "taught" };
+    }
+    let Some(size) = f.size_db else {
+        return Verdict { who: Who::Unknown("no size measurement for this movement".into()), basis: "" };
+    };
+    let sizes: Vec<f32> = movers.iter().filter_map(|m| m.size_db).collect();
+    if sizes.len() < MIN_AUTO_SAMPLES {
+        return Verdict { who: Who::Unknown(format!("still collecting examples of movement ({} of {MIN_AUTO_SAMPLES})", sizes.len())), basis: "" };
+    }
+    let (lo, hi, nl, nh, sd) = two_means(&sizes);
+    let gap = hi - lo;
+    let labeled_near = |center: f32, other: f32| -> Vec<WhoLabel> { labeled.iter().filter_map(|m| m.size_db.map(|s| (s, m.who))).filter(|(s, _)| (s - center).abs() < (s - other).abs()).map(|(_, w)| w).collect() };
+    if gap >= 3.0 && gap >= 4.0 * sd && nl >= 3 && nh >= 3 {
+        let (dl, dh) = ((size - lo).abs(), (size - hi).abs());
+        let conf = (0.7 * (dl - dh).abs() / (dl + dh).max(1e-6)).min(0.7);
+        if conf < 0.15 {
+            return Verdict { who: Who::Unknown("between the two kinds of movers seen so far".into()), basis: "" };
+        }
+        let hi_side = dh < dl;
+        let name_hi = majority(&labeled_near(hi, lo)).unwrap_or(WhoLabel::Person);
+        let name_lo = majority(&labeled_near(lo, hi)).unwrap_or(WhoLabel::Pet);
+        return Verdict { who: as_who(if hi_side { name_hi } else { name_lo }, conf), basis: "learned" };
+    }
+    match majority(&labeled.iter().map(|m| m.who).collect::<Vec<_>>()) {
+        Some(k) => Verdict { who: as_who(k, 0.4), basis: "learned" },
+        None => Verdict { who: Who::Person(0.35), basis: "assumed" },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +203,29 @@ mod tests {
         assert!(matches!(classify(&v, &f(11.0)), Who::Pet(_)));
         assert!(matches!(classify(&[], &f(11.0)), Who::Unknown(_)));
         assert!(matches!(classify(&v, &f(13.3)), Who::Unknown(_)));
+    }
+
+    fn mv(size: f32) -> MoverSample {
+        MoverSample { at_unix: 0, size_db: Some(size), speed_mps: None, wifi_ratio: None }
+    }
+    fn feat(size: f32) -> Features {
+        Features { size_db: Some(size), ..Default::default() }
+    }
+
+    /// LOGIC CHECK (hand-made sizes, never reaches the UI): with five movers near 20 dB and five near 10 dB the app
+    /// finds two groups with no taps: 19 dB is a person, 11 dB a pet; with only one size it assumes a person; with too
+    /// few examples it says unknown; and a few of your own labels rename a group.
+    #[test]
+    fn logic_check_learns_two_kinds_without_taps() {
+        let two: Vec<MoverSample> = [19.0, 20.0, 21.0, 20.5, 19.5, 10.0, 9.5, 10.5, 11.0, 9.0].iter().map(|s| mv(*s)).collect();
+        let v = verdict(&[], &two, &feat(19.0));
+        assert!(matches!(v.who, Who::Person(_)) && v.basis == "learned");
+        assert!(matches!(verdict(&[], &two, &feat(10.5)).who, Who::Pet(_)));
+        let one: Vec<MoverSample> = [19.0, 20.0, 21.0, 20.5, 19.5, 20.2, 19.8, 20.1].iter().map(|s| mv(*s)).collect();
+        let v1 = verdict(&[], &one, &feat(20.0));
+        assert!(matches!(v1.who, Who::Person(_)) && v1.basis == "assumed");
+        assert!(matches!(verdict(&[], &two[..4], &feat(19.0)).who, Who::Unknown(_)));
+        let tagged = vec![MotionSample { at_unix: 0, who: WhoLabel::Pet, size_db: Some(20.0), speed_mps: None, wifi_ratio: None }];
+        assert!(matches!(verdict(&tagged, &two, &feat(19.0)).who, Who::Pet(_)));
     }
 }

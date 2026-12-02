@@ -6,7 +6,7 @@ mod view3d;
 use analysis::{
     aploc::{fit_aps, ApFit},
     personloc,
-    who::{classify as classify_who, Features, Who},
+    who::{verdict as who_verdict, Features, Verdict, Who},
     security::{AwayMonitor, Inputs, OpeningState, Phase},
     map::{detect_barriers, floor_loss_db, locate, Barrier, Fix},
     monitor::Movement,
@@ -15,8 +15,8 @@ use analysis::{
 };
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense};
 use engine::{now_ms, AudioStatus, Engine};
-use plan::{draw_floor, draw_grid, st, Blob, PlanData, GRID_H, GRID_W};
-use storage::{new_id, now_unix, AlertLabel, AlertRecord, AppState, ApStat, Floor, House, MotionSample, ObjectKind, OpenState, Opening, OpeningKind, PlacedObject, WhoLabel, RoomScan, Sensitivity, Spot, Store, TrainingSegment, UserWall};
+use plan::{draw_floor, draw_grid, st, Blob, Figure, PlanData, GRID_H, GRID_W};
+use storage::{new_id, now_unix, AlertLabel, AlertRecord, AppState, ApStat, Floor, House, MotionSample, MoverSample, ObjectKind, OpenState, Opening, OpeningKind, PlacedObject, WhoLabel, RoomScan, Sensitivity, Spot, Store, TrainingSegment, UserWall};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tool {
@@ -29,6 +29,15 @@ enum Tool {
     Wall,
     MoveObject,
     Computer,
+}
+
+/// One stretch of continuous movement being measured, so it can be saved as a single example.
+struct Episode {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    sizes: Vec<f32>,
+    speeds: Vec<f32>,
+    ratios: Vec<f32>,
 }
 
 enum CaptureKind {
@@ -103,6 +112,7 @@ struct App {
     show_barriers: bool,
     show_aps: bool,
     pending_teach: Option<WhoLabel>,
+    episode: Option<Episode>,
     selected_object: Option<String>,
     wall_start: Option<(f32, f32)>,
     away: AwayMonitor,
@@ -146,7 +156,7 @@ impl App {
             store: None, screen: Screen::Consent, state: AppState::default(), consent_check: false,
             engine: Engine::new(&cc.egui_ctx), houses: vec![], house: None, floor_idx: 0, paused: false,
             tool: Tool::None, capture: None, room_scan_target: None, status: String::new(),
-            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, pending_teach: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
+            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, pending_teach: None, episode: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
             wizard: false, wizard_floor: String::new(), wizard_sound: false, wizard_level: 0, muted: false, duty_epoch: std::time::Instant::now(), sound_off_reason: String::new(), force_audio_until: None, pending_scan: None, guided_since: None,
             new_floor_name: String::new(), new_floor_level: 0, new_house_name: String::new(), rename_buf: String::new(),
             spot_label: String::new(), selected_opening: None, confirm: None,
@@ -208,7 +218,7 @@ impl App {
         self.selected_opening = None;
         self.tool = Tool::None;
         self.engine.clear_live();
-        self.engine.audio_status = AudioStatus::Off;
+        self.engine.stop_audio(); // sound restarts with a fresh self-test for the new house
         self.derived = Derived::default();
     }
 
@@ -542,7 +552,17 @@ impl eframe::App for App {
             Screen::Main => {}
         }
 
+        if let Some(h) = &self.house {
+            let (z, r) = match h.away.sensitivity {
+                Sensitivity::Low => (3.0, 1.2),
+                Sensitivity::Medium => (2.5, 1.15),
+                Sensitivity::High => (2.0, 1.1),
+            };
+            self.engine.fast_z = z;
+            self.engine.fast_rel = r;
+        }
         self.tick_security(ctx);
+        self.track_episode();
         if let Some(w) = self.pending_teach.take() {
             if let Some(f) = self.movement_features() {
                 if let Some(h) = &mut self.house {
@@ -796,14 +816,20 @@ impl App {
             if self.engine.mover.is_some() {
                 let counts = |w: WhoLabel| self.house.as_ref().map_or(0, |h| h.motion_samples.iter().filter(|s| s.who == w).count());
                 let (np, nq, no) = (counts(WhoLabel::Person), counts(WhoLabel::Pet), counts(WhoLabel::Other));
+                let shown = self.current_who().map_or("not sure yet".to_string(), |v| match v.who {
+                    Who::Person(_) => format!("person ({})", v.basis),
+                    Who::Pet(_) => format!("pet ({})", v.basis),
+                    Who::Other(_) => format!("something else ({})", v.basis),
+                    Who::Unknown(_) => "not sure yet".to_string(),
+                });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Movement detected. Who is it? Teach the app:").color(Color32::from_rgb(170, 110, 20)));
-                    for (lab, w) in [("Person", WhoLabel::Person), ("Pet", WhoLabel::Pet), ("Other", WhoLabel::Other)] {
+                    ui.label(RichText::new(format!("Movement detected. Shown as: {shown}. Wrong? Correct it:")).color(Color32::from_rgb(170, 110, 20)));
+                    for (lab, w) in [("It's a person", WhoLabel::Person), ("It's a pet", WhoLabel::Pet), ("Other", WhoLabel::Other)] {
                         if ui.small_button(lab).clicked() {
                             self.pending_teach = Some(w);
                         }
                     }
-                    ui.label(RichText::new(format!("taught so far: {np} person, {nq} pet, {no} other (it answers after 4 examples of two kinds)")).small().color(g));
+                    ui.label(RichText::new(format!("your corrections so far: {np} person, {nq} pet, {no} other")).small().color(g));
                 });
             }
             if let Some(t) = self.guided_since {
@@ -817,16 +843,19 @@ impl App {
             if let Some(e) = &self.engine.wifi_error {
                 ui.colored_label(Color32::from_rgb(160, 60, 40), format!("Wi-Fi: {e}"));
             }
+            let src = if self.engine.fast_active() { ", fast link" } else { ", scans" };
             let mv = match &self.engine.movement {
-                Movement::Unknown(r) => format!("house movement (Wi-Fi): -- ({r})"),
-                Movement::NoUnusualVariation(c) => format!("house movement (Wi-Fi): none unusual ({:.0}%)", c * 100.0),
-                Movement::Moving(c) => format!("house movement (Wi-Fi): movement somewhere in the house, location unknown ({:.0}%)", c * 100.0),
+                Movement::Unknown(r) => format!("house movement (Wi-Fi{src}): -- ({r})"),
+                Movement::NoUnusualVariation(c) => format!("house movement (Wi-Fi{src}): none unusual ({:.0}%)", c * 100.0),
+                Movement::Moving(c) => format!("house movement (Wi-Fi{src}): movement somewhere in the house, location unknown ({:.0}%)", c * 100.0),
             };
             ui.label(RichText::new(mv).color(g));
             if let Some(e) = self.engine.events.last() {
                 ui.label(RichText::new(format!("last lasting signal change: {} access points shifted, median {:+.1} dB", e.aps, e.median_shift_db)).color(g));
             }
-            if let Some(fix) = &self.derived.fix {
+            if let Some(mf) = self.house.as_ref().and_then(|h| h.floors.iter().find(|f| f.computer.is_some()).map(|f| f.name.clone())) {
+                ui.label(RichText::new(format!("this computer: marked by you on {mf}")).color(g));
+            } else if let Some(fix) = &self.derived.fix {
                 let fname = self.house.as_ref().and_then(|h| h.floors.get(fix.floor_index)).map_or("?".into(), |f| f.name.clone());
                 let fc = fix.floor_confidence.map_or("only floor with matches".to_string(), |c| format!("{:.0}%", c * 100.0));
                 ui.label(RichText::new(format!("this computer is probably on: {fname} (floor confidence {fc})")).color(g));
@@ -1086,19 +1115,65 @@ impl App {
     }
 
     /// Measurements of the movement being sensed right now, for telling people from pets.
+    /// Link disturbance for every network: from the scans, with the connected router's quick readings taking over for it.
+    fn weights_now(&self) -> std::collections::HashMap<String, f32> {
+        let mut w = self.derived.link_weights.clone();
+        if let Some((b, x)) = self.engine.fast_weight() {
+            w.insert(b, x);
+        }
+        w
+    }
+
     fn movement_features(&self) -> Option<Features> {
         let (_, size, speed) = self.engine.mover?;
         let c = match &self.engine.sound_motion {
             SoundMotion::Moving(c, _) => *c,
             _ => return None,
         };
-        let wsum: f32 = self.derived.link_weights.values().sum();
-        Some(Features { size_db: Some(size), speed_mps: speed, wifi_ratio: if self.derived.link_weights.is_empty() { None } else { Some(wsum / c.max(0.05)) } })
+        let weights = self.weights_now();
+        let wsum: f32 = weights.values().sum();
+        Some(Features { size_db: Some(size), speed_mps: speed, wifi_ratio: if weights.is_empty() { None } else { Some(wsum / c.max(0.05)) } })
     }
 
-    fn current_who(&self) -> Option<Who> {
+    fn current_who(&self) -> Option<Verdict> {
         let f = self.movement_features()?;
-        Some(classify_who(&self.house.as_ref()?.motion_samples, &f))
+        let h = self.house.as_ref()?;
+        Some(who_verdict(&h.motion_samples, &h.movers, &f))
+    }
+
+    /// Saves every stretch of movement as one example, with no tapping, so the app can find the natural groups of movers.
+    fn track_episode(&mut self) {
+        match self.movement_features() {
+            Some(f) => {
+                let now = std::time::Instant::now();
+                let e = self.episode.get_or_insert_with(|| Episode { start: now, last: now, sizes: vec![], speeds: vec![], ratios: vec![] });
+                e.last = now;
+                e.sizes.extend(f.size_db);
+                e.speeds.extend(f.speed_mps);
+                e.ratios.extend(f.wifi_ratio);
+            }
+            None => {
+                if self.episode.as_ref().map_or(false, |e| e.last.elapsed().as_secs() >= 3) {
+                    let e = self.episode.take().unwrap();
+                    let med = |mut v: Vec<f32>| -> Option<f32> {
+                        if v.is_empty() {
+                            return None;
+                        }
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        Some(v[v.len() / 2])
+                    };
+                    if e.last.duration_since(e.start).as_secs() >= 4 && e.sizes.len() >= 6 {
+                        if let Some(h) = &mut self.house {
+                            h.movers.push(MoverSample { at_unix: now_unix(), size_db: med(e.sizes), speed_mps: med(e.speeds), wifi_ratio: med(e.ratios) });
+                            while h.movers.len() > 400 {
+                                h.movers.remove(0);
+                            }
+                        }
+                        self.save();
+                    }
+                }
+            }
+        }
     }
 
     /// The movement / breathing cloud for floor `fi`: a probability map built from the Wi-Fi links that are being
@@ -1109,6 +1184,10 @@ impl App {
         let (l, lsig) = match fl.computer {
             Some(p) => (p, 0.3),
             None => {
+                // once the computer is marked on a floor, movement is only located on that floor
+                if h.floors.iter().any(|f| f.computer.is_some()) {
+                    return None;
+                }
                 let f = self.derived.fix.as_ref().filter(|f| f.floor_index == fi)?;
                 ((f.x, f.y), f.radius_m)
             }
@@ -1121,19 +1200,24 @@ impl App {
             _ if wifi_moving => (None, "movement (Wi-Fi only)", 0.3),
             _ => return None,
         };
-        let est = personloc::estimate(l, lsig, &self.derived.ap_fits, &self.derived.link_weights, sound_range, self.view_region())?;
-        let (who, height) = match self.current_who() {
-            Some(Who::Person(c)) => (format!("likely person, {:.0}%", c * 100.0), 1.8),
-            Some(Who::Pet(c)) => (format!("likely pet, {:.0}%", c * 100.0), 0.5),
-            Some(Who::Other(c)) => (format!("likely something else, {:.0}%", c * 100.0), 1.0),
-            _ => ("person, pet or air flow: unknown".to_string(), 1.2),
+        let weights = self.weights_now();
+        // a person is inside the mapped area, so the part of a sound-distance ring outside it is dropped
+        let est = personloc::estimate_within(l, lsig, &self.derived.ap_fits, &weights, sound_range, self.view_region(), mapped_area(fl))
+            .or_else(|| personloc::estimate(l, lsig, &self.derived.ap_fits, &weights, sound_range, self.view_region()))?;
+        let (who, height, figure) = match self.current_who() {
+            Some(Verdict { who: Who::Person(c), basis }) => (format!("likely person: {basis}, {:.0}%", c * 100.0), 1.8, Figure::Person),
+            Some(Verdict { who: Who::Pet(c), basis }) => (format!("likely pet: {basis}, {:.0}%", c * 100.0), 0.5, Figure::Pet),
+            Some(Verdict { who: Who::Other(c), basis }) => (format!("likely something else: {basis}, {:.0}%", c * 100.0), 1.0, Figure::Cloud),
+            _ => ("person, pet or air flow: unknown".to_string(), 1.2, Figure::Cloud),
         };
+        // a symbol at a point would claim more than a spread-out estimate can support: show just the area then
+        let (figure, who) = if est.ring_m.is_some() || est.spread_m > 2.5 { (Figure::Cloud, format!("{who}; area only, too spread out for a spot")) } else { (figure, who) };
         let sources = match (est.wifi_links, sound_range.is_some()) {
             (0, _) => "sound".to_string(),
             (n, true) => format!("{n} Wi-Fi links + sound"),
             (n, false) => format!("{n} Wi-Fi links"),
         };
-        Some(Blob { x: est.cx, y: est.cy, radius_m: est.spread_m, confidence: est.quality, kind, who, height_m: height, ring: est.ring_m, cells: est.cells, sources, breathing: v.breathing, heart: v.heart })
+        Some(Blob { figure, x: est.cx, y: est.cy, radius_m: est.spread_m, confidence: est.quality, kind, who, height_m: height, ring: est.ring_m, cells: est.cells, sources, breathing: v.breathing, heart: v.heart })
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
@@ -1361,7 +1445,7 @@ impl App {
                         h.cache = Default::default();
                     }
                     self.engine.clear_live();
-                    self.engine.audio_status = AudioStatus::Off;
+                    self.engine.stop_audio();
                     self.engine.forget_selftest();
                     self.derived = Derived::default();
                     self.save();
@@ -1460,7 +1544,7 @@ impl App {
         ui.label("macOS: Wi-Fi network names need Location permission; microphone needs Microphone permission.");
         ui.separator();
         ui.label(RichText::new("About and privacy").strong());
-        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. The app makes no network connections, has no accounts and no telemetry. It contains no simulated or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
+        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. The app makes no network connections, has no accounts and no telemetry. It contains no fake or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
         if let Some(s) = &self.store {
             ui.label(format!("Data folder: {}", s.data_dir().display()));
         }
@@ -1618,13 +1702,14 @@ impl App {
             let mut summary = a.summary.clone();
             let mut quiet = false;
             if a.kind == "movement" || a.kind == "sound-motion" {
-                match &who {
-                    Some(Who::Pet(c)) if ignore_pets && *c >= 0.7 => {
+                match who.as_ref().map(|v| (&v.who, v.basis)) {
+                    // only movement you have taught it about is ever ignored; a guess from size never silences an alert
+                    Some((Who::Pet(c), "taught")) if ignore_pets && *c >= 0.7 => {
                         quiet = true;
                         summary = format!("{summary} (likely pet, ignored)");
                     }
-                    Some(Who::Pet(c)) => summary = format!("{summary} (likely pet, {:.0}%)", c * 100.0),
-                    Some(Who::Person(c)) => summary = format!("{summary} (likely person, {:.0}%)", c * 100.0),
+                    Some((Who::Pet(c), b)) => summary = format!("{summary} (likely pet: {b}, {:.0}%)", c * 100.0),
+                    Some((Who::Person(c), b)) => summary = format!("{summary} (likely person: {b}, {:.0}%)", c * 100.0),
                     _ => {}
                 }
             }
@@ -1857,4 +1942,30 @@ fn main() -> eframe::Result {
         },
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+
+/// The part of a floor that has been mapped, plus 1 m all round. None while the map is too small to say where people can be.
+fn mapped_area(f: &Floor) -> Option<(f32, f32, f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = f.spots.iter().map(|s| (s.x, s.y)).collect();
+    pts.extend(f.openings.iter().map(|o| (o.x, o.y)));
+    pts.extend(f.objects.iter().map(|o| (o.x, o.y)));
+    for w in &f.walls {
+        pts.push(w.a);
+        pts.push(w.b);
+    }
+    if pts.len() < 6 {
+        return None;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for (x, y) in pts {
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    if x1 - x0 < 4.0 || y1 - y0 < 3.0 {
+        return None;
+    }
+    Some((x0 - 1.0, x1 + 1.0, y0 - 1.0, y1 + 1.0))
 }

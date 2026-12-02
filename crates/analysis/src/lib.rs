@@ -4,6 +4,7 @@
 
 pub mod map;
 pub mod aploc;
+pub mod fast;
 pub mod monitor;
 pub mod personloc;
 pub mod openings;

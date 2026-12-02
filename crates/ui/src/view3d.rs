@@ -6,7 +6,7 @@
 //! sound echoes as rings on the floor, the computer's estimate, and a grainy 3D cloud for movement.
 //! No house outline is invented: the floor plate is just the drawing canvas with its 1 m grid.
 
-use crate::plan::{kind_color, st, PlanData, PRESENCE};
+use crate::plan::{kind_color, st, Figure, PlanData, PRESENCE};
 use analysis::openings::Class;
 use eframe::egui::{self, epaint::Shape, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke};
 use storage::{ObjectKind, OpeningKind, PlacedObject};
@@ -198,6 +198,12 @@ fn prism(cx: &Ctx, l: &mut Layers, ground: bool, quad: [(f32, f32); 4], h0: f32,
             l.upright.push((d, f));
         }
     }
+}
+
+/// An axis-aligned box centred at (x, y), used for the person and pet symbols.
+fn abox(cx: &Ctx, l: &mut Layers, x: f32, y: f32, hw: f32, hd: f32, z0: f32, z1: f32, c: Color32) {
+    let q = [(x - hw, y - hd), (x + hw, y - hd), (x + hw, y + hd), (x - hw, y + hd)];
+    prism(cx, l, false, q, z0, z1, c, st(0.7, shade(c, 0.55)), false);
 }
 
 fn seg_quad(a: (f32, f32), b: (f32, f32), half: f32) -> [(f32, f32); 4] {
@@ -414,14 +420,18 @@ fn floor_content(cx: &Ctx, d: &PlanData, selected: bool, l: &mut Layers) {
     }
 
     // access points whose position was estimated from the mapping walk
+    let mut labelled: Vec<(f32, f32)> = vec![];
     for a in d.aps {
         let c = col(80, 110, 160, cx.a(210.0));
         let ring: Vec<Pos2> = (0..=36).map(|k| { let t = k as f32 / 36.0 * std::f32::consts::TAU; cx.p(a.x + a.radius_m * t.cos(), a.y + a.radius_m * t.sin(), 0.0) }).collect();
-        l.ground.push(Prim::Line { pts: ring, stroke: st(1.0, col(80, 110, 160, cx.a(110.0))), dashed: true });
+        if a.radius_m <= 4.0 {
+            l.ground.push(Prim::Line { pts: ring, stroke: st(1.0, col(80, 110, 160, cx.a(110.0))), dashed: true });
+        }
         let top = cx.p(a.x, a.y, 2.0);
         l.upright.push((cx.d(a.x, a.y, 1.0), Prim::Line { pts: vec![cx.p(a.x, a.y, 0.0), top], stroke: st(1.0, c), dashed: false }));
         l.upright.push((cx.d(a.x, a.y, 2.0), Prim::Dot { p: top, r: 4.0, c }));
-        if labels {
+        if labels && !labelled.iter().any(|(x, y)| ((x - a.x).powi(2) + (y - a.y).powi(2)).sqrt() < 2.0) {
+            labelled.push((a.x, a.y));
             l.labels.push(Prim::Text { p: top + egui::vec2(6.0, -2.0), al: Align2::LEFT_CENTER, s: a.ssid.clone().unwrap_or_else(|| "access point".into()) + " (est.)", sz: 9.0, c: col(70, 95, 140, 235.0) });
         }
     }
@@ -432,15 +442,41 @@ fn floor_content(cx: &Ctx, d: &PlanData, selected: bool, l: &mut Layers) {
         let shadow_r = b.radius_m.clamp(0.4, 4.0);
         let shadow: Vec<Pos2> = (0..24).map(|k| { let a = k as f32 / 24.0 * std::f32::consts::TAU; cx.p(b.x + shadow_r * 0.9 * a.cos(), b.y + shadow_r * 0.9 * a.sin(), 0.0) }).collect();
         l.ground.push(Prim::Poly { pts: shadow, fill: col(PRESENCE.0, PRESENCE.1, PRESENCE.2, 18.0), stroke: Stroke::NONE, dashed: false });
+        let figure = b.figure != Figure::Cloud;
         for (ci, (x, y, m)) in b.cells.iter().enumerate() {
-            let n = ((m / pmax) * 12.0).ceil() as i32;
+            let n = ((m / pmax) * if figure { 5.0 } else { 12.0 }).ceil() as i32;
             for g in 0..n {
                 let (jx, jy, jz) = (hash3(ci as i32, g, 1), hash3(ci as i32, g, 2), hash3(ci as i32, g, 3));
-                let (gx, gy, gz) = (x + (jx - 0.5) * 0.5, y + (jy - 0.5) * 0.5, jz * b.height_m);
-                l.upright.push((cx.d(gx, gy, gz), Prim::Dot { p: cx.p(gx, gy, gz), r: 1.6, c: col(PRESENCE.0, PRESENCE.1, PRESENCE.2, 150.0 + 70.0 * (m / pmax)) }));
+                let (gx, gy, gz) = (x + (jx - 0.5) * 0.5, y + (jy - 0.5) * 0.5, jz * if figure { 1.2 } else { b.height_m });
+                l.upright.push((cx.d(gx, gy, gz), Prim::Dot { p: cx.p(gx, gy, gz), r: 1.6, c: col(PRESENCE.0, PRESENCE.1, PRESENCE.2, if figure { 100.0 } else { 150.0 } + 70.0 * (m / pmax)) }));
             }
         }
-        let t = cx.p(b.x, b.y, b.height_m + 0.5);
+        // a person or pet symbol at the centre of the estimate (an icon, not a measured body)
+        let (ax, ay) = (b.x, b.y);
+        let base = col(PRESENCE.0, PRESENCE.1, PRESENCE.2, cx.a(240.0));
+        let light = col(250, 190, 105, cx.a(245.0));
+        match b.figure {
+            Figure::Person => {
+                abox(cx, l, ax - 0.09, ay, 0.06, 0.07, 0.0, 0.8, base);
+                abox(cx, l, ax + 0.09, ay, 0.06, 0.07, 0.0, 0.8, base);
+                abox(cx, l, ax, ay, 0.2, 0.11, 0.8, 1.4, base);
+                abox(cx, l, ax - 0.26, ay, 0.05, 0.06, 0.85, 1.35, base);
+                abox(cx, l, ax + 0.26, ay, 0.05, 0.06, 0.85, 1.35, base);
+                abox(cx, l, ax, ay, 0.1, 0.1, 1.42, 1.66, light);
+            }
+            Figure::Pet => {
+                abox(cx, l, ax, ay, 0.3, 0.12, 0.22, 0.46, base);
+                abox(cx, l, ax + 0.36, ay, 0.1, 0.09, 0.34, 0.56, light);
+                abox(cx, l, ax + 0.38, ay - 0.06, 0.03, 0.025, 0.56, 0.64, base);
+                abox(cx, l, ax + 0.38, ay + 0.06, 0.03, 0.025, 0.56, 0.64, base);
+                for (dx, dy) in [(-0.2f32, -0.08f32), (-0.2, 0.08), (0.2, -0.08), (0.2, 0.08)] {
+                    abox(cx, l, ax + dx, ay + dy, 0.03, 0.03, 0.0, 0.22, base);
+                }
+                abox(cx, l, ax - 0.36, ay, 0.1, 0.025, 0.42, 0.5, base);
+            }
+            Figure::Cloud => {}
+        }
+        let t = cx.p(b.x, b.y, if figure { if b.figure == Figure::Person { 2.0 } else { 0.9 } } else { b.height_m + 0.5 });
         let breath = b.breathing.map_or("breathing: --".to_string(), |(v, cf)| format!("breathing: {v:.0}/min ({:.0}%)", cf * 100.0));
         let heart = b.heart.map_or("heart: --".to_string(), |(v, cf)| format!("heart: {v:.0} bpm, experimental ({:.0}%)", cf * 100.0));
         let g = col(80, 84, 94, 235.0);

@@ -7,7 +7,7 @@
 //! The strongest peak is the speaker-to-microphone direct path; everything after it
 //! is echo, measured as extra path length. A wall at distance D adds about 2D.
 //!
-//! Nothing here is simulated: if the hardware cannot play/record these frequencies,
+//! Nothing here is faked: if the hardware cannot play/record these frequencies,
 //! the self-test fails and sound sensing is disabled with a reason.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

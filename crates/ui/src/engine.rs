@@ -3,6 +3,7 @@
 //! Everything here comes from real hardware. When a sensor is off or unavailable the fields stay empty.
 
 use analysis::{
+    fast::{FastEvidence, FastStore},
     monitor::{ChangeDetector, ChangeEvent, Movement},
     sound::{MotionDetector, RoomScanAccumulator, SoundMotion, Vitals, VitalsEstimator},
     wifi::LiveStore,
@@ -20,6 +21,7 @@ pub fn now_ms() -> u64 {
 }
 
 enum ScanMsg {
+    Fast(Observation),
     Scan(Vec<Observation>),
     Error(String),
 }
@@ -65,6 +67,14 @@ pub struct Engine {
     pub last_scan_ok: Option<Instant>,
     /// Since when Wi-Fi scans have been failing (None while they succeed).
     pub err_since: Option<Instant>,
+    /// Fast (about 2 per second) readings of the connected router, and what they say.
+    pub fast: FastStore,
+    pub fast_evidence: Option<FastEvidence>,
+    fast_last: Option<Instant>,
+    fast_eval: Instant,
+    /// How clearly more jumpy than usual the connected router must be to count as disturbed (set from the sensitivity setting).
+    pub fast_z: f32,
+    pub fast_rel: f32,
 }
 
 impl Engine {
@@ -73,6 +83,22 @@ impl Engine {
         let idle = Arc::new(AtomicBool::new(true)); // sensing starts only when the app says so
         let mut scanner = default_scanner();
         let backend = scanner.backend_name();
+        // a second reader takes quick readings of the connected router (no scan, so no throttling)
+        let (ftx, fflag, fctx) = (tx.clone(), idle.clone(), ctx.clone());
+        let mut fast_scanner = default_scanner();
+        std::thread::spawn(move || loop {
+            if fflag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if let Ok(Some(o)) = fast_scanner.link_sample() {
+                if ftx.send(ScanMsg::Fast(o)).is_err() {
+                    break;
+                }
+                fctx.request_repaint();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        });
         let (flag, ctx) = (idle.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut last: Option<Instant> = None;
@@ -101,7 +127,7 @@ impl Engine {
             session: None, audio_status: AudioStatus::Off, test_snrs: vec![],
             motion: MotionDetector::new(), vitals: VitalsEstimator::new(),
             sound_motion: SoundMotion::Unknown("sound sensing off".into()), mover: None,
-            vitals_out: Vitals::default(), room_scan: None, audio_summary: None, self_test_snr: None, last_vitals: Instant::now(), new_selftest: None, tested: None, amplitude: 0.0, last_scan_ok: None, err_since: None,
+            vitals_out: Vitals::default(), room_scan: None, audio_summary: None, self_test_snr: None, last_vitals: Instant::now(), new_selftest: None, tested: None, amplitude: 0.0, last_scan_ok: None, err_since: None, fast: FastStore::new(), fast_evidence: None, fast_last: None, fast_eval: Instant::now(), fast_z: 2.5, fast_rel: 1.15,
         }
     }
 
@@ -164,8 +190,22 @@ impl Engine {
         self.vitals_out = Vitals::default();
     }
 
+    /// True while quick readings of the connected router are arriving.
+    pub fn fast_active(&self) -> bool {
+        self.fast_last.map_or(false, |t| t.elapsed().as_secs() < 10)
+    }
+
+    /// (connected router, how strongly its quick readings say it is being disturbed 0..1), once its normal behaviour is learned.
+    pub fn fast_weight(&self) -> Option<(String, f32)> {
+        let e = self.fast_evidence.as_ref().filter(|e| e.usable)?;
+        Some((self.fast.bssid.clone()?, ((e.z - 2.0) / 6.0).clamp(0.0, 1.0)))
+    }
+
     pub fn clear_live(&mut self) {
         self.live.clear();
+        self.fast.clear();
+        self.fast_evidence = None;
+        self.fast_last = None;
         self.last_scan.clear();
         self.events.clear();
         self.change = ChangeDetector::default();
@@ -206,9 +246,15 @@ impl Engine {
                     self.last_scan = v;
                     self.wifi_error = None;
                     let now = now_ms();
-                    self.movement = analysis::monitor::movement(&self.live, now);
+                    self.movement = analysis::monitor::movement_with_fast(&self.live, &self.fast, now, self.fast_z, self.fast_rel);
                     if let Some(ev) = self.change.update(&self.live, now) {
                         self.events.push(ev);
+                    }
+                }
+                ScanMsg::Fast(o) => {
+                    if let (Some(st), Some(r)) = (o.stamp_ms, o.rssi_dbm) {
+                        self.fast.push(st, r as f32, &o.bssid);
+                        self.fast_last = Some(Instant::now());
                     }
                 }
                 ScanMsg::Error(e) => {
@@ -216,6 +262,12 @@ impl Engine {
                     self.wifi_error = Some(e);
                 }
             }
+        }
+        if self.fast_last.is_some() && self.fast_eval.elapsed() >= Duration::from_secs(1) {
+            self.fast_eval = Instant::now();
+            let now = now_ms();
+            self.fast_evidence = Some(self.fast.evidence_with(now, self.fast_z, self.fast_rel));
+            self.movement = analysis::monitor::movement_with_fast(&self.live, &self.fast, now, self.fast_z, self.fast_rel);
         }
         let mut frames = vec![];
         if let Some(s) = &self.session {
@@ -248,7 +300,7 @@ impl Engine {
             if let Some((acc, _)) = &mut self.room_scan {
                 acc.push(&f.profile, f.wall_m_per_bin, f.direct_snr_db, SELF_TEST_MIN_SNR_DB);
             }
-            self.sound_motion = self.motion.update(&f.profile, f.wall_m_per_bin, f.period_s);
+            self.sound_motion = self.motion.update(&f.iq, f.wall_m_per_bin, f.period_s);
             self.mover = self.motion.mover();
             let moving = matches!(self.sound_motion, SoundMotion::Moving(..));
             self.vitals.push(&f.iq, f.wall_m_per_bin, f.direct_snr_db, f.period_s, moving, f.epoch);

@@ -57,6 +57,38 @@ impl WifiScanner for WindowsScanner {
     fn min_interval(&self) -> Duration {
         Duration::from_secs(10)
     }
+    fn link_sample(&mut self) -> Result<Option<Observation>, ScanError> {
+        let h = self.open()?;
+        unsafe {
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            check(WlanEnumInterfaces(h, None, &mut list), "WlanEnumInterfaces")?;
+            if (*list).dwNumberOfItems == 0 {
+                WlanFreeMemory(list as *const _);
+                return Err(ScanError::NoAdapter);
+            }
+            let guid: GUID = (*list).InterfaceInfo[0].InterfaceGuid;
+            WlanFreeMemory(list as *const _);
+            // signal strength of the current connection, in dBm
+            let (mut size, mut data) = (0u32, std::ptr::null_mut::<std::ffi::c_void>());
+            if WlanQueryInterface(h, &guid, wlan_intf_opcode_rssi, None, &mut size, &mut data, None) != 0 || data.is_null() {
+                return Ok(None); // not connected
+            }
+            let rssi = *(data as *const i32);
+            WlanFreeMemory(data as *const _);
+            // which network it is
+            let (mut size2, mut data2) = (0u32, std::ptr::null_mut::<std::ffi::c_void>());
+            let mut bssid = "connected-network".to_string();
+            if WlanQueryInterface(h, &guid, wlan_intf_opcode_current_connection, None, &mut size2, &mut data2, None) == 0 && !data2.is_null() {
+                let a = &(*(data2 as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes;
+                let b = a.dot11Bssid;
+                bssid = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5]);
+                WlanFreeMemory(data2 as *const _);
+            }
+            let now = SystemTime::now();
+            Ok(Some(Observation { bssid, ssid: None, rssi_dbm: Some(rssi), frequency_mhz: None, channel: None, age_ms: Some(0), stamp_ms: Some(unix_ms(now)), read_at: now }))
+        }
+    }
+
     fn scan(&mut self) -> Result<Vec<Observation>, ScanError> {
         let h = self.open()?;
         unsafe {

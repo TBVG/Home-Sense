@@ -12,7 +12,16 @@ pub const GRID_H: f32 = 20.0;
 /// Colour of the movement/presence cloud: warm amber, calm (not an alarm colour), distinct from the red used for alerts.
 pub const PRESENCE: (u8, u8, u8) = (232, 150, 40);
 
+/// What to draw for movement: a person, a pet, or (when the app does not know) just the grainy cloud.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Figure {
+    Cloud,
+    Person,
+    Pet,
+}
+
 pub struct Blob {
+    pub figure: Figure,
     pub x: f32,
     pub y: f32,
     pub radius_m: f32,
@@ -227,27 +236,51 @@ pub fn draw_floor(p: &Painter, map: &dyn Fn(f32, f32) -> Pos2, px_per_m: f32, d:
     }
 
     // estimated access points (from the signal pattern during the mapping walk)
+    let mut labelled: Vec<(f32, f32)> = vec![];
     for a in d.aps {
         let c = map(a.x, a.y);
         let col = Color32::from_rgba_unmultiplied(80, 110, 160, 200);
         let pts: Vec<Pos2> = (0..=36).map(|k| { let t = k as f32 / 36.0 * std::f32::consts::TAU; map(a.x + a.radius_m * t.cos(), a.y + a.radius_m * t.sin()) }).collect();
-        dashed(p, &pts, st(1.0, col.gamma_multiply(0.5)));
+        if a.radius_m <= 4.0 {
+            dashed(p, &pts, st(1.0, col.gamma_multiply(0.5))); // a far-away network is only known as a direction: no huge ring
+        }
         p.add(Shape::convex_polygon(vec![c + egui::vec2(0.0, -5.0), c + egui::vec2(5.0, 0.0), c + egui::vec2(0.0, 5.0), c + egui::vec2(-5.0, 0.0)], col, Stroke::NONE));
-        if d.labels {
+        if d.labels && !labelled.iter().any(|(x, y)| ((x - a.x).powi(2) + (y - a.y).powi(2)).sqrt() < 2.0) {
+            labelled.push((a.x, a.y));
             p.text(c + egui::vec2(7.0, -2.0), Align2::LEFT_CENTER, a.ssid.clone().unwrap_or_else(|| "access point".into()) + " (est.)", FontId::proportional(9.0), Color32::from_rgb(70, 95, 140));
         }
     }
 
-    // movement: a grainy cloud that follows the probability map (as large as the uncertainty)
+    // movement: a grainy halo that follows the probability map (as large as the uncertainty), and a person or
+    // pet symbol at its centre when the app has a likely answer. The symbol is an icon, not a measured body.
     if let (Some(b), true) = (&d.blob, d.detail) {
         let col = |a: f32| Color32::from_rgba_unmultiplied(PRESENCE.0, PRESENCE.1, PRESENCE.2, a as u8);
         let pmax = b.cells.iter().map(|c| c.2).fold(0.0f32, f32::max).max(1e-6);
+        let per_cell = if b.figure == Figure::Cloud { 9.0 } else { 4.0 };
         for (ci, (x, y, m)) in b.cells.iter().enumerate() {
-            let n = ((m / pmax) * 9.0).ceil() as i32;
+            let n = ((m / pmax) * per_cell).ceil() as i32;
             for g in 0..n {
                 let (jx, jy) = (hash(ci as i32 * 31 + g, 7), hash(ci as i32 * 17 + g, 11));
-                p.circle_filled(map(x + (jx - 0.5) * 0.5, y + (jy - 0.5) * 0.5), 1.5, col(150.0 + 70.0 * (m / pmax)));
+                p.circle_filled(map(x + (jx - 0.5) * 0.5, y + (jy - 0.5) * 0.5), 1.5, col(if b.figure == Figure::Cloud { 150.0 + 70.0 * (m / pmax) } else { 90.0 + 60.0 * (m / pmax) }));
             }
+        }
+        let k = (px_per_m.max(18.0)) / px_per_m; // keep the symbol visible when zoomed far out
+        let ell = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<Pos2> { (0..24).map(|i| { let t = i as f32 / 24.0 * std::f32::consts::TAU; map(cx + k * rx * t.cos(), cy + k * ry * t.sin()) }).collect() };
+        let fill = col(235.0);
+        let line = st(1.2, Color32::from_rgb(150, 85, 15));
+        match b.figure {
+            Figure::Person => {
+                p.add(Shape::convex_polygon(ell(b.x, b.y, 0.26, 0.15), fill, line)); // shoulders seen from above
+                p.add(Shape::convex_polygon(ell(b.x, b.y, 0.11, 0.11), col(255.0), line)); // head
+            }
+            Figure::Pet => {
+                p.add(Shape::convex_polygon(ell(b.x, b.y, 0.30, 0.13), fill, line)); // body
+                p.add(Shape::convex_polygon(ell(b.x + k * 0.34, b.y, 0.10, 0.09), col(255.0), line)); // head
+                p.add(Shape::convex_polygon(ell(b.x + k * 0.38, b.y - k * 0.08, 0.04, 0.04), fill, line)); // ears
+                p.add(Shape::convex_polygon(ell(b.x + k * 0.38, b.y + k * 0.08, 0.04, 0.04), fill, line));
+                p.line_segment([map(b.x - k * 0.30, b.y), map(b.x - k * 0.48, b.y - k * 0.12)], st(2.0, Color32::from_rgb(150, 85, 15))); // tail
+            }
+            Figure::Cloud => {}
         }
         if d.labels {
             let t = map(b.x, b.y) + egui::vec2(10.0, -12.0);

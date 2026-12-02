@@ -225,6 +225,15 @@ pub enum WhoLabel {
     Other,
 }
 
+/// One movement episode seen automatically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoverSample {
+    pub at_unix: u64,
+    pub size_db: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub wifi_ratio: Option<f32>,
+}
+
 /// What the sensors measured while the user said who was moving. Used to learn what people and pets look like in this home.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotionSample {
@@ -290,6 +299,10 @@ pub struct House {
     /// Movement the user taught the app: who it was, with the measurements taken at that moment.
     #[serde(default)]
     pub motion_samples: Vec<MotionSample>,
+    /// Measurements of every movement episode the app saw by itself (nobody told it who). Used to find the
+    /// natural groups of movers, such as bigger and smaller ones.
+    #[serde(default)]
+    pub movers: Vec<MoverSample>,
 }
 
 fn yes() -> bool {
@@ -304,7 +317,7 @@ fn default_quiet_end() -> u8 {
 
 impl House {
     pub fn new(id: String, name: String) -> Self {
-        Self { id, name, floors: vec![], wifi_enabled: true, sound_enabled: true, pet_safe: true, quiet_hours: false, quiet_start_hour: 22, quiet_end_hour: 7, cache: Cache::default(), away: AwaySettings::default(), away_armed: false, alerts: vec![], motion_samples: vec![] }
+        Self { id, name, floors: vec![], wifi_enabled: true, sound_enabled: true, pet_safe: true, quiet_hours: false, quiet_start_hour: 22, quiet_end_hour: 7, cache: Cache::default(), away: AwaySettings::default(), away_armed: false, alerts: vec![], motion_samples: vec![], movers: vec![] }
     }
 }
 
