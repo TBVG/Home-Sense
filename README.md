@@ -33,7 +33,7 @@ If you want, you can link several of your own devices on your home network (see 
 - A guess of which spot and floor the computer is on.
 - Movement in the house, from Wi-Fi. It reads the router you are connected to about twice a second. That is far better than scans, which only arrive every 5 to 15 seconds.
 - Doors and windows: open, closed or unknown, after you train them.
-- Sound: wall distances, motion, breathing and Heart rate.
+- Sound: wall distances, motion, breathing. Heart rate is experimental.
 - Sound motion and breathing use the phase of the echo, not only its strength. This is more sensitive.
 - Sound motion adds up echoes over a slice about as wide as the chirp can resolve (about 4 cm). This catches fainter movers.
 
@@ -81,7 +81,7 @@ If you want, you can link several of your own devices on your home network (see 
 - Sound only reaches a few metres, so the circles of two devices overlap only when both are near the movement.
 - It stays on your home network. Addresses that are not on your local network are refused. Nothing goes to the internet or to any server.
 - Everything is encrypted and signed with the key from your pairing code. Stranger packets, old packets and copied packets are dropped.
-- Phones are not supported yet. See "Phones" below. The message format is written down in `docs/LINK_PROTOCOL.md`.
+- Phones are not supported yet.
 
 **Privacy and safety**
 - By default the app makes no network connections. If you turn on linking, it talks only to your own paired devices on your home network.
@@ -110,12 +110,12 @@ The tests in the project are tiny math checks on pure functions.
 - Breathing and heart rate are experimental. Heart rate is almost always `--`.
 - Person versus pet is a guess from size.
 - Wi-Fi alone catches only a minority of movement at a low false-alarm level. Sound is much better when it is on.
-- All thresholds are design guesses.
 - Wi-Fi movement needs tens of minutes of history before it can judge.
 - Sound gives a distance but no direction. So one computer often cannot say where someone is.
 - Sound only sees a person within a few metres, and a small pet only when it is very close.
 - Routers of neighbours are placed only roughly, often 2 to 3 metres off.
 - If you change the sound code, learned person and pet sizes may need to be learned again.
+
 
 ## How to run it
 You need Rust 1.81 or newer. Get it at https://rustup.rs.
@@ -213,4 +213,9 @@ To build a program you can start later, run `cargo build --release -p home-aware
 - `crates/ui`: the app window.
 
 ## License
-GNU Affero General Public License v3.0 or later. See `LICENSE` and `NOTICE`.
+- The code is under the GNU Affero General Public License v3.0 or later. See `LICENSE` and `NOTICE`.
+- The link protocol description in `docs/LINK_PROTOCOL.md` is under the Apache License 2.0. See `docs/LICENSE-APACHE-2.0.txt`. Anyone may build compatible devices from it.
+- A commercial licence is available for companies that cannot use the AGPL. See `COMMERCIAL-LICENSE.md`.
+- If you want to contribute, read `CONTRIBUTING.md` first. Every contribution needs the short agreement in it.
+- The names and logos are not covered by these licences.
+- Copyright holder: TBVG. For licence questions write to tariq.biviji@gmail.com.

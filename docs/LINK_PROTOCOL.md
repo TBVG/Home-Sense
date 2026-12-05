@@ -1,4 +1,7 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Link protocol (version 1)
+
+This description is licensed under the Apache License 2.0 (see `LICENSE-APACHE-2.0.txt` in this folder). Anyone may build compatible devices from it. The code of this project that implements it is under the AGPL.
 
 This is how devices that you own talk to each other when you turn on "Link my other devices". It is written down so that
 other kinds of device, such as a small sensor board or a phone app, can join later. No phone or sensor app is built yet.
