@@ -24,6 +24,9 @@ pub struct Spot {
     pub label: Option<String>,
     pub taken_unix: u64,
     pub aps: Vec<ApStat>,
+    /// Name of the linked device that took this measurement. None means this device took it.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -303,11 +306,43 @@ pub struct House {
     /// natural groups of movers, such as bigger and smaller ones.
     #[serde(default)]
     pub movers: Vec<MoverSample>,
+    /// Optional link with your other devices. Off by default.
+    #[serde(default)]
+    pub link: LinkSettings,
+    /// When the shared house plan (layout) was last changed, in ms. Newer wins when linked devices differ.
+    #[serde(default)]
+    pub plan_rev: u64,
+    /// Fingerprint of the layout when plan_rev was set, to notice local edits.
+    #[serde(default)]
+    pub plan_fp_seen: String,
 }
 
+/// Optional link between your own devices on the same home network. Off unless you turn it on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkSettings {
+    pub enabled: bool,
+    pub device_name: String,
+    pub port: u16,
+    /// Shared key as 64 hex characters. Empty until you create or enter a pairing code. Stored encrypted with the house.
+    pub key_hex: String,
+    /// Addresses of your other devices, such as 192.168.1.20. Only local addresses are accepted.
+    pub peers: Vec<String>,
+    /// Arming or disarming Away mode on one device does the same on the linked devices.
+    pub share_arming: bool,
+    /// Share the house plan and Wi-Fi measurements with linked devices, and take theirs.
+    #[serde(default = "yes")]
+    pub share_plan: bool,
+}
 fn yes() -> bool {
     true
 }
+impl Default for LinkSettings {
+    fn default() -> Self {
+        Self { enabled: false, device_name: String::new(), port: 47321, key_hex: String::new(), peers: vec![], share_arming: true, share_plan: true }
+    }
+}
+
+
 fn default_quiet_start() -> u8 {
     22
 }
@@ -317,7 +352,7 @@ fn default_quiet_end() -> u8 {
 
 impl House {
     pub fn new(id: String, name: String) -> Self {
-        Self { id, name, floors: vec![], wifi_enabled: true, sound_enabled: true, pet_safe: true, quiet_hours: false, quiet_start_hour: 22, quiet_end_hour: 7, cache: Cache::default(), away: AwaySettings::default(), away_armed: false, alerts: vec![], motion_samples: vec![], movers: vec![] }
+        Self { id, name, floors: vec![], wifi_enabled: true, sound_enabled: true, pet_safe: true, quiet_hours: false, quiet_start_hour: 22, quiet_end_hour: 7, cache: Cache::default(), away: AwaySettings::default(), away_armed: false, alerts: vec![], motion_samples: vec![], movers: vec![], link: LinkSettings::default(), plan_rev: 0, plan_fp_seen: String::new() }
     }
 }
 

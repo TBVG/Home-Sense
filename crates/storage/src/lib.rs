@@ -6,6 +6,7 @@
 //! * If the keychain is unavailable, nothing is written. There is no plaintext fallback.
 
 pub mod model;
+pub mod sync;
 pub use model::*;
 
 use chacha20poly1305::{aead::{Aead, KeyInit}, ChaCha20Poly1305, Key, Nonce};

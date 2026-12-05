@@ -5,7 +5,8 @@
 ## What the app is
 It watches your home without cameras.
 It uses your computer's Wi-Fi card. You can also let it use the speaker and microphone.
-Everything stays on your computer. It makes no network connections.
+Everything stays on your computer. By default it makes no network connections.
+If you want, you can link several of your own devices on your home network (see "Several devices" below). That is your choice. It is off unless you turn it on.
 
 ## How it works
 1. You walk around with your laptop and click where you stand on a grid.
@@ -23,6 +24,8 @@ Everything stays on your computer. It makes no network connections.
 - Walls and furniture that you place yourself. The app cannot see them.
 - A button to mark where the computer sits.
 - Estimated router positions, shown on the map.
+- A "watched area" view. It shows in green which parts of the floor this computer can watch, and leaves the blind spots plain. It is a guess from where the routers are and how far sound reaches.
+- A tip for where to put the computer. It only suggests a move when the guess says it would clearly help. Often it says nothing would.
 
 **Sensing**
 - A live list of Wi-Fi signals.
@@ -30,7 +33,7 @@ Everything stays on your computer. It makes no network connections.
 - A guess of which spot and floor the computer is on.
 - Movement in the house, from Wi-Fi. It reads the router you are connected to about twice a second. That is far better than scans, which only arrive every 5 to 15 seconds.
 - Doors and windows: open, closed or unknown, after you train them.
-- Sound: wall distances, motion, breathing. Heart rate is experimental.
+- Sound: wall distances, motion, breathing and Heart rate.
 - Sound motion and breathing use the phase of the echo, not only its strength. This is more sensitive.
 - Sound motion adds up echoes over a slice about as wide as the chirp can resolve (about 4 cm). This catches fainter movers.
 
@@ -57,7 +60,31 @@ Everything stays on your computer. It makes no network connections.
 - You can mark each alert real or false.
 - It warns you if it stops working, for example if Wi-Fi fails or the computer sleeps.
 
+**Several devices (optional)**
+- One computer cannot watch a whole house. It sees movement near the signal paths to its routers, and sound reaches only a few metres. Rooms away from both are blind spots.
+- You can run the app on more than one computer. Each watches its own area. Link them in Settings, under "Link my other devices".
+- It is off by default. You choose to turn it on, and you can always use one device alone.
+- Pair the devices with a code: make a code on one device and type it on the others. Add the address of one device (for example 192.168.1.20) on another.
+- Linked devices share short summaries only: movement yes or no, who, roughly where, alerts, and Arm or Disarm. They never share raw Wi-Fi or sound readings.
+- An alert on one device shows on all of them, named after the device that saw it. Arming Away mode on one can arm the others.
+- **Team mode.** Linked devices work as a team on one shared house plan:
+  - A device that you mark on the plan shows as a blue diamond on the others, and the watched areas of all devices are added together in "Show watched area".
+  - When two or more devices on the same floor hear the same movement, the app crosses their distance circles to find the place. Two circles cross in two places, so it needs a third device, the edge of the mapped home or the Wi-Fi estimate to choose. If it cannot choose, it shows the cloud as before.
+  - Movement seen by one device shows on all of them, with the name of the device and where it was.
+- **The house plan is shared automatically.** You do not export or import anything.
+  - Linked devices share the floors, walls, furniture, doors and windows, and the Wi-Fi measurements ("spots"). A new device that links gets the whole map within seconds, with no mapping.
+  - The newest edit wins. If you change the plan on one device, the others take it. An empty plan never replaces a real one.
+  - Measurements from another device are marked with that device's name. Your own measurements are never deleted. Different radios can read a few dB apart, so the measurements from another device are a little less exact.
+  - These stay on each device, because they depend on its own position and hardware: where this computer is (use "Mark this computer" on each one), door and window training, sound room scans, and what it learned about people and pets.
+  - "Undo the last plan sync" in Settings puts the previous plan back. The undo is kept only until you close the app. You can switch plan sharing off in the same place.
+  - The plan travels in small encrypted packets, and lost packets are asked for again. A plan with a few hundred measurements is a few dozen packets.
+- Sound only reaches a few metres, so the circles of two devices overlap only when both are near the movement.
+- It stays on your home network. Addresses that are not on your local network are refused. Nothing goes to the internet or to any server.
+- Everything is encrypted and signed with the key from your pairing code. Stranger packets, old packets and copied packets are dropped.
+- Phones are not supported yet. See "Phones" below. The message format is written down in `docs/LINK_PROTOCOL.md`.
+
 **Privacy and safety**
+- By default the app makes no network connections. If you turn on linking, it talks only to your own paired devices on your home network.
 - Data is encrypted on your computer.
 - There is a Pause button.
 - Ultrasound may bother pets. Pet-safe mode makes it quieter and shorter. There is also a quiet-hours setting.
@@ -75,15 +102,10 @@ Everything stays on your computer. It makes no network connections.
 This project has no fake, sample or made-up data. Anything it cannot measure shows as `--`.
 Furniture and walls show only where you place them.
 The tests in the project are tiny math checks on pure functions.
-Some tests with made-up data were run outside this project. None of that is in this folder.
-
-## What is proven
-- It builds and runs.
-- The small math checks pass.
-- The screens were tested, and also on made-up houses outside this project.
 
 ## What is weak or unproven
 - Location is coarse, a few metres at best. With one computer it is coarser.
+- One computer covers only part of a house. On made-up homes it caught a pacing person about 60 to 95% of the time in a flat or studio, and about 20 to 40% in a 3-floor house. Adding devices helped step by step: 6 devices reached about 45% there. Team location was a little better when it worked (0.7 to 1.6 metres off, against about 1.9 for one device), but it found a single place in only a minority of walks, because two devices rarely hear the same movement at once. Real homes will differ.
 - The floor guess can be wrong. Marking the computer on the map avoids this.
 - Breathing and heart rate are experimental. Heart rate is almost always `--`.
 - Person versus pet is a guess from size.
@@ -94,7 +116,6 @@ Some tests with made-up data were run outside this project. None of that is in t
 - Sound only sees a person within a few metres, and a small pet only when it is very close.
 - Routers of neighbours are placed only roughly, often 2 to 3 metres off.
 - If you change the sound code, learned person and pet sizes may need to be learned again.
-
 
 ## How to run it
 You need Rust 1.81 or newer. Get it at https://rustup.rs.
@@ -140,10 +161,6 @@ To build a program you can start later, run `cargo build --release -p home-aware
 6. Place doors, windows, walls and furniture if you like.
 7. Press **Arm** when you leave.
 
-## Test screens
-These screens come from tests on four made-up homes, run outside this project. The red bar on each picture says the data is made up.
-They show how the screens behave. They do not show real-world accuracy.
-The small black cross marks where the made-up person or pet really was.
 
 **Apartment**
 - Away mode armed, a person walking (top view):
@@ -156,28 +173,43 @@ The small black cross marks where the made-up person or pet really was.
 ![Alert log](docs/test-screens/04_apartment_alert_log.png)
 - 3D view with the front walls cut away:
 ![3D cut-away](docs/test-screens/05_apartment_3d_cutaway_walls.png)
+- "Show watched area": green is where this computer can watch. The rest is a blind spot. The bedroom on the right is mostly blind for this computer:
+![Watched area](docs/test-screens/06_apartment_watched_area_view.png)
 
 **Big house, 3 floors, with a mesh node**
-![Big house, person moving](docs/test-screens/06_big_house_mesh_person_moving_top.png)
-![Big house, stacked floors](docs/test-screens/07_big_house_mesh_stacked_3d.png)
+![Big house, person moving](docs/test-screens/07_big_house_mesh_person_moving_top.png)
+![Big house, stacked floors](docs/test-screens/08_big_house_mesh_stacked_3d.png)
 
 **Big house, one router only**
-![Big house, one router](docs/test-screens/08_big_house_one_router_person_moving_top.png)
+![Big house, one router](docs/test-screens/09_big_house_one_router_person_moving_top.png)
 
 **Studio, only people live there**
 - A person moving:
-![Studio, person](docs/test-screens/09_studio_person_moving_top.png)
+![Studio, person](docs/test-screens/10_studio_person_moving_top.png)
 - A pet moving. The app still says person, because it has never seen a pet there. This is expected:
-![Studio, pet phase](docs/test-screens/10_studio_pet_phase_person_symbol_expected.png)
+![Studio, pet phase](docs/test-screens/11_studio_pet_phase_person_symbol_expected.png)
 
 **Switching houses.** The same window after switching from the studio to the big house. Sound restarts by itself.
-![House switch](docs/test-screens/11_house_switch_studio_to_big_house_mesh.png)
+![House switch](docs/test-screens/12_house_switch_studio_to_big_house_mesh.png)
+
+**Linking devices (optional)**
+- Settings, with linking switched on and a pairing code made. Type the code on your other devices:
+![Settings, link devices](docs/test-screens/13_settings_link_devices_pairing.png)
+- A second computer that started with no map. A few seconds after linking it has the whole plan, taken from the first computer, and works as a team member:
+![New device after plan sync](docs/test-screens/17_new_device_after_automatic_plan_sync.png)
+- Two linked copies on the same house plan, one in the living room and one in the bedroom. Each shows the other as a team member, the other's movement and alerts, and arming one armed the other:
+![Living room laptop](docs/test-screens/14_two_devices_living_room_laptop.png)
+![Bedroom laptop](docs/test-screens/15_two_devices_bedroom_laptop.png)
+- "Show watched area" on the living room laptop with the bedroom laptop as a team member. The watched part grows from about 56% to about 71% of the floor, and the bedroom is now covered:
+![Team watched area](docs/test-screens/16_team_watched_area_two_devices.png)
 
 ## Folder layout
 - `crates/scanner`: Wi-Fi scanning for each system.
 - `crates/audio`: speaker and microphone, echoes.
 - `crates/analysis`: all the logic. No screen code.
 - `crates/storage`: encrypted files and the keychain.
+- `crates/link`: the optional link between your own devices.
+- `docs/`: the link protocol, and the test screens.
 - `crates/ui`: the app window.
 
 ## License

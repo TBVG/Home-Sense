@@ -1847,9 +1847,11 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
+ "link",
  "notify-rust",
  "rfd",
  "scanner",
+ "serde_json",
  "storage",
 ]
 
@@ -2202,6 +2204,17 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "link"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "flate2",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

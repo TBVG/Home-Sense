@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 mod engine;
+mod linkrt;
 mod plan;
 mod view3d;
 
@@ -111,6 +112,14 @@ struct App {
     show_layout: bool,
     show_barriers: bool,
     show_aps: bool,
+    show_coverage: bool,
+    sync_undo: Option<Vec<Floor>>,
+    sync_note: String,
+    sync_key: Option<(u64, String, usize)>,
+    linkrt: linkrt::LinkRuntime,
+    spot_tip: Option<String>,
+    link_code_input: String,
+    link_peers_text: String,
     pending_teach: Option<WhoLabel>,
     episode: Option<Episode>,
     selected_object: Option<String>,
@@ -156,7 +165,7 @@ impl App {
             store: None, screen: Screen::Consent, state: AppState::default(), consent_check: false,
             engine: Engine::new(&cc.egui_ctx), houses: vec![], house: None, floor_idx: 0, paused: false,
             tool: Tool::None, capture: None, room_scan_target: None, status: String::new(),
-            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, pending_teach: None, episode: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
+            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, show_coverage: false, sync_undo: None, sync_note: String::new(), sync_key: None, linkrt: Default::default(), spot_tip: None, link_code_input: String::new(), link_peers_text: String::new(), pending_teach: None, episode: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
             wizard: false, wizard_floor: String::new(), wizard_sound: false, wizard_level: 0, muted: false, duty_epoch: std::time::Instant::now(), sound_off_reason: String::new(), force_audio_until: None, pending_scan: None, guided_since: None,
             new_floor_name: String::new(), new_floor_level: 0, new_house_name: String::new(), rename_buf: String::new(),
             spot_label: String::new(), selected_opening: None, confirm: None,
@@ -337,7 +346,7 @@ impl App {
                 let Some(h) = &mut self.house else { return };
                 match c.kind {
                     CaptureKind::Spot { label, with_sound } => {
-                        h.floors[fi].spots.push(Spot { id: new_id(), x: c.x, y: c.y, label: if label.trim().is_empty() { None } else { Some(label.trim().into()) }, taken_unix: now_unix(), aps: stats.clone() });
+                        h.floors[fi].spots.push(Spot { source: None, id: new_id(), x: c.x, y: c.y, label: if label.trim().is_empty() { None } else { Some(label.trim().into()) }, taken_unix: now_unix(), aps: stats.clone() });
                         self.status = format!("Spot saved from {} access points.", stats.len());
                         if with_sound {
                             want_scan = Some((c.x, c.y));
@@ -532,7 +541,7 @@ impl eframe::App for App {
                         ui.set_max_width(560.0);
                         ui.label("This app senses movement and breathing in your home using this computer's Wi-Fi radio and, optionally, its speaker and microphone.\n\n\
                                   Everyone who lives in or regularly visits the home should know about this and agree.\n\n\
-                                  Everything stays on this computer, encrypted. The app makes no network connections, has no accounts and sends no telemetry.\n\n\
+                                  Everything stays on this computer, encrypted. By default the app makes no network connections. It has no accounts and sends no telemetry. Only if you turn on \"Link my other devices\" does it talk to your own paired devices on your home network, and never to the internet.\n\n\
                                   Sound sensing uses ultrasound (about 18-20 kHz). It is inaudible to most adults but may bother pets such as dogs, cats and small rodents.\n\n\
                                   The Pause button stops all sensing immediately.");
                         ui.add_space(12.0);
@@ -561,6 +570,7 @@ impl eframe::App for App {
             self.engine.fast_z = z;
             self.engine.fast_rel = r;
         }
+        self.link_tick(ctx);
         self.tick_security(ctx);
         self.track_episode();
         if let Some(w) = self.pending_teach.take() {
@@ -743,6 +753,13 @@ impl App {
             ui.checkbox(&mut self.show_layout, "Show furniture and walls");
             ui.checkbox(&mut self.show_barriers, "Show measured barriers");
             ui.checkbox(&mut self.show_aps, "Show access points (estimated)");
+            ui.checkbox(&mut self.show_coverage, "Show watched area (a guess)").on_hover_text("Green: parts of the floor this computer can watch. Uncoloured: blind spots. Based on where the routers are and how far sound reaches.");
+            if ui.button("Where should this computer go?").clicked() {
+                self.spot_tip = Some(self.best_spot_tip());
+            }
+            if let Some(t) = &self.spot_tip {
+                ui.label(RichText::new(t.as_str()).small());
+            }
         });
     }
 
@@ -850,6 +867,26 @@ impl App {
                 Movement::Moving(c) => format!("house movement (Wi-Fi{src}): movement somewhere in the house, location unknown ({:.0}%)", c * 100.0),
             };
             ui.label(RichText::new(mv).color(g));
+            if let Some(pct) = self.coverage_percent() {
+                ui.label(RichText::new(format!("watched by this computer: about {pct:.0}% of the mapped floor (a guess). The rest is a blind spot.")).color(g));
+            }
+            if self.linkrt.running() {
+                let online = self.linkrt.peers.values().filter(|p| p.last.elapsed().as_secs() < 15).count();
+                ui.label(RichText::new(format!("linked devices online: {online}")).color(g));
+                if let Some(r) = &self.linkrt.receiving {
+                    ui.label(RichText::new(r.as_str()).color(Color32::from_rgb(160, 90, 20)));
+                }
+                let (team, other) = self.computer_floor().map(|i| self.team_peers(i)).unwrap_or_default();
+                if !team.is_empty() {
+                    ui.label(RichText::new(format!("working as a team on this floor: {} (they share this house plan)", team.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))).color(g));
+                }
+                if !other.is_empty() {
+                    ui.label(RichText::new(format!("linked, but a different house plan, so no teamwork: {}. Copy the plan with Export and Import backup, then mark each computer.", other.join(", "))).color(Color32::from_rgb(160, 90, 20)));
+                }
+                for (n, place) in self.linkrt.moving_elsewhere() {
+                    ui.label(RichText::new(format!("movement reported by {n}: {place}")).color(Color32::from_rgb(160, 90, 20)));
+                }
+            }
             if let Some(e) = self.engine.events.last() {
                 ui.label(RichText::new(format!("last lasting signal change: {} access points shifted, median {:+.1} dB", e.aps, e.median_shift_db)).color(g));
             }
@@ -996,6 +1033,8 @@ impl App {
                                 computer: h.floors[*i].computer,
                                 aps: if self.show_aps && *i == fi { &self.derived.ap_fits } else { &[] },
                                 detail: true,
+                                coverage: None,
+                                peers: &[],
                                 labels: !self.stacked,
                             },
                         })
@@ -1049,7 +1088,9 @@ impl App {
             let blob = self.blob_for(fi);
             let empty = vec![];
             let bars = if self.show_barriers { self.derived.barriers.as_ref().and_then(|b| b.as_ref().ok()).unwrap_or(&empty) } else { &empty };
-            draw_floor(&painter, &map, s, &PlanData { floor: &h.floors[fi], barriers: bars, classes: &self.derived.classes, fix, blob, selected_opening: self.selected_opening.as_deref(), objects: if self.show_layout { &h.floors[fi].objects } else { &[] }, walls: if self.show_layout { &h.floors[fi].walls } else { &[] }, selected_object: self.selected_object.as_deref(), computer: h.floors[fi].computer, aps: if self.show_aps { &self.derived.ap_fits } else { &[] }, detail: true, labels: true });
+            let cov_grid = if self.show_coverage { self.coverage_grid(fi) } else { None };
+            let team_marks: Vec<(String, f32, f32)> = self.team_peers(fi).0.into_iter().map(|p| (p.name, p.x, p.y)).collect();
+            draw_floor(&painter, &map, s, &PlanData { coverage: cov_grid.as_ref(), peers: &team_marks, floor: &h.floors[fi], barriers: bars, classes: &self.derived.classes, fix, blob, selected_opening: self.selected_opening.as_deref(), objects: if self.show_layout { &h.floors[fi].objects } else { &[] }, walls: if self.show_layout { &h.floors[fi].walls } else { &[] }, selected_object: self.selected_object.as_deref(), computer: h.floors[fi].computer, aps: if self.show_aps { &self.derived.ap_fits } else { &[] }, detail: true, labels: true });
             if let Some((wx, wy)) = self.wall_start {
                 painter.circle_stroke(map(wx, wy), 6.0, st(2.0, Color32::from_rgb(40, 110, 220)));
             }
@@ -1204,6 +1245,17 @@ impl App {
         // a person is inside the mapped area, so the part of a sound-distance ring outside it is dropped
         let est = personloc::estimate_within(l, lsig, &self.derived.ap_fits, &weights, sound_range, self.view_region(), mapped_area(fl))
             .or_else(|| personloc::estimate(l, lsig, &self.derived.ap_fits, &weights, sound_range, self.view_region()))?;
+        // linked devices on this plan that also hear it: where the distance circles cross is the place
+        let team_fix = sound_range.and_then(|r| {
+            let (tp, _) = self.team_peers(fi);
+            let rings: Vec<analysis::team::Ring> = std::iter::once(analysis::team::Ring { x: l.0, y: l.1, range: r }).chain(tp.iter().filter_map(|p| p.ring.map(|rr| analysis::team::Ring { x: p.x, y: p.y, range: rr }))).collect();
+            let prior = if est.ring_m.is_none() { Some((est.cx, est.cy, est.spread_m)) } else { None };
+            analysis::team::fuse(&rings, self.view_region(), mapped_area(fl), prior).filter(|f| !f.ambiguous)
+        });
+        let (ex, ey, espread, ecells, ering) = match &team_fix {
+            Some(f) => (f.x, f.y, f.spread_m, f.cells.clone(), None),
+            None => (est.cx, est.cy, est.spread_m, est.cells.clone(), est.ring_m),
+        };
         let (who, height, figure) = match self.current_who() {
             Some(Verdict { who: Who::Person(c), basis }) => (format!("likely person: {basis}, {:.0}%", c * 100.0), 1.8, Figure::Person),
             Some(Verdict { who: Who::Pet(c), basis }) => (format!("likely pet: {basis}, {:.0}%", c * 100.0), 0.5, Figure::Pet),
@@ -1211,13 +1263,14 @@ impl App {
             _ => ("person, pet or air flow: unknown".to_string(), 1.2, Figure::Cloud),
         };
         // a symbol at a point would claim more than a spread-out estimate can support: show just the area then
-        let (figure, who) = if est.ring_m.is_some() || est.spread_m > 2.5 { (Figure::Cloud, format!("{who}; area only, too spread out for a spot")) } else { (figure, who) };
+        let (figure, who) = if ering.is_some() || espread > 2.5 { (Figure::Cloud, format!("{who}; area only, too spread out for a spot")) } else { (figure, who) };
         let sources = match (est.wifi_links, sound_range.is_some()) {
+            _ if team_fix.is_some() => format!("sound distances from {} devices", team_fix.as_ref().map_or(0, |f| f.devices)),
             (0, _) => "sound".to_string(),
             (n, true) => format!("{n} Wi-Fi links + sound"),
             (n, false) => format!("{n} Wi-Fi links"),
         };
-        Some(Blob { figure, x: est.cx, y: est.cy, radius_m: est.spread_m, confidence: est.quality, kind, who, height_m: height, ring: est.ring_m, cells: est.cells, sources, breathing: v.breathing, heart: v.heart })
+        Some(Blob { figure, x: ex, y: ey, radius_m: espread, confidence: if team_fix.is_some() { 0.8 } else { est.quality }, kind, who, height_m: height, ring: ering, cells: ecells, sources, breathing: v.breathing, heart: v.heart })
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
@@ -1462,6 +1515,8 @@ impl App {
             self.confirm = Some(Confirm::DeleteAll);
         }
         ui.separator();
+        self.link_settings_ui(ui);
+        ui.separator();
         ui.label(RichText::new("Away mode").strong());
         let mut away_dirty = false;
         if let Some(h) = &mut self.house {
@@ -1544,7 +1599,7 @@ impl App {
         ui.label("macOS: Wi-Fi network names need Location permission; microphone needs Microphone permission.");
         ui.separator();
         ui.label(RichText::new("About and privacy").strong());
-        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. The app makes no network connections, has no accounts and no telemetry. It contains no fake or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
+        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. By default the app makes no network connections. It has no accounts and no telemetry. If you turn on linking, it talks only to your own paired devices on your home network, never to the internet. It contains no fake or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
         if let Some(s) = &self.store {
             ui.label(format!("Data folder: {}", s.data_dir().display()));
         }
@@ -1558,6 +1613,11 @@ fn fmt_time(unix: u64) -> String {
 
 impl App {
     fn arm(&mut self) {
+        self.arm_ex(false, None);
+    }
+
+    /// `from_peer`: the command came from a linked device, so it is not sent on again.
+    fn arm_ex(&mut self, from_peer: bool, grace_ms: Option<u64>) {
         let Some(h) = &self.house else { return };
         if self.paused {
             self.status = "Resume sensing before arming.".into();
@@ -1567,7 +1627,8 @@ impl App {
             self.status = "Turn Wi-Fi sensing on in Settings before arming.".into();
             return;
         }
-        let grace = h.away.grace_secs as u64 * 1000;
+        let grace = grace_ms.unwrap_or(h.away.grace_secs as u64 * 1000);
+        let share = h.link.share_arming;
         self.away.arm(now_ms(), grace);
         self.events_seen = self.engine.events.len();
         self.banner = None;
@@ -1581,9 +1642,20 @@ impl App {
         }
         self.save();
         self.status = "Arming: leave now. Alerts start when the countdown ends.".into();
+        if !from_peer && share {
+            self.linkrt.send(link::Msg::Arm { grace_secs: (grace / 1000) as u32 });
+        }
     }
 
     fn disarm(&mut self) {
+        self.disarm_ex(false);
+    }
+
+    fn disarm_ex(&mut self, from_peer: bool) {
+        let share = self.house.as_ref().map_or(false, |h| h.link.share_arming);
+        if !from_peer && share {
+            self.linkrt.send(link::Msg::Disarm);
+        }
         self.away.disarm();
         self.health_msg = None;
         self.health_notified = false;
@@ -1616,6 +1688,9 @@ impl App {
             h.alerts.remove(0);
         }
         self.save();
+        if !quiet && kind != "linked" {
+            self.share_alert(kind, summary, confidence);
+        }
         if !quiet {
             self.banner = Some(format!("{summary} ({})", fmt_time(now_unix())));
             self.notify(ctx, "Home awareness", summary);
@@ -1968,4 +2043,320 @@ fn mapped_area(f: &Floor) -> Option<(f32, f32, f32, f32)> {
         return None;
     }
     Some((x0 - 1.0, x1 + 1.0, y0 - 1.0, y1 + 1.0))
+}
+
+
+// ---------------------------------------------------------------- linking with other devices, and what this computer can watch
+impl App {
+    fn device_name(&self) -> String {
+        match self.house.as_ref().map(|h| h.link.device_name.trim().to_string()) {
+            Some(n) if !n.is_empty() => n,
+            _ => "this computer".to_string(),
+        }
+    }
+
+    fn share_alert(&self, kind: &str, summary: &str, confidence: f32) {
+        if self.linkrt.running() {
+            self.linkrt.send(link::Msg::Alert(link::AlertMsg { name: self.device_name(), kind: kind.into(), summary: summary.into(), confidence }));
+        }
+    }
+
+    fn computer_floor(&self) -> Option<usize> {
+        self.house.as_ref()?.floors.iter().position(|f| f.computer.is_some())
+    }
+
+    /// Where on floor `fi` this computer can watch.
+    fn coverage_grid(&self, fi: usize) -> Option<analysis::coverage::Grid> {
+        let h = self.house.as_ref()?;
+        let fl = h.floors.get(fi)?;
+        let laptop = fl.computer?;
+        let area = mapped_area(fl)?;
+        let mut g = analysis::coverage::grid(laptop, &self.derived.ap_fits, area, h.sound_enabled);
+        // linked devices on the same plan watch their own parts too
+        for p in self.team_peers(fi).0 {
+            g.union_with(&analysis::coverage::grid((p.x, p.y), &self.derived.ap_fits, area, true));
+        }
+        Some(g)
+    }
+
+    /// Linked devices that use the same house plan and sit on floor `fi`, and the names of linked devices whose plan differs.
+    fn team_peers(&self, fi: usize) -> (Vec<TeamPeer>, Vec<String>) {
+        let (mut same, mut other) = (vec![], vec![]);
+        let Some(h) = &self.house else { return (same, other) };
+        let Some(fl) = h.floors.get(fi) else { return (same, other) };
+        let fp = analysis::team::plan_fingerprint(&h.floors);
+        for p in self.linkrt.peers.values().filter(|p| p.last.elapsed().as_secs() < 15) {
+            let Some(s) = &p.status else { continue };
+            match (&s.plan, &s.pos) {
+                (Some(pf), Some((lvl, x, y))) if *pf == fp => {
+                    if *lvl == fl.level {
+                        same.push(TeamPeer { name: s.name.clone(), x: *x, y: *y, ring: if p.last.elapsed().as_secs() < 6 { s.ring_m } else { None } });
+                    }
+                }
+                (Some(pf), _) if *pf != fp => other.push(s.name.clone()),
+                _ => {}
+            }
+        }
+        (same, other)
+    }
+
+    fn coverage_percent(&self) -> Option<f32> {
+        let fi = self.computer_floor()?;
+        let area = mapped_area(self.house.as_ref()?.floors.get(fi)?)?;
+        Some(self.coverage_grid(fi)?.watched_percent(area))
+    }
+
+    /// "near the sofa", "near the bedroom door", or the name of the floor when nothing marked is close.
+    fn place_near(&self, fi: usize, x: f32, y: f32) -> String {
+        let Some(fl) = self.house.as_ref().and_then(|h| h.floors.get(fi)) else { return "somewhere in the house".into() };
+        let mut best: Option<(f32, String)> = None;
+        let mut consider = |px: f32, py: f32, name: String| {
+            let d = (px - x).hypot(py - y);
+            if d <= 2.5 && best.as_ref().map_or(true, |b| d < b.0) {
+                best = Some((d, name));
+            }
+        };
+        for o in &fl.openings {
+            let name = o.label.clone().unwrap_or_else(|| format!("{:?}", o.kind).to_lowercase());
+            consider(o.x, o.y, name);
+        }
+        for o in &fl.objects {
+            let name = o.label.clone().unwrap_or_else(|| format!("{:?}", o.kind).to_lowercase());
+            consider(o.x, o.y, name);
+        }
+        if let Some(c) = fl.computer {
+            consider(c.0, c.1, "this computer".into());
+        }
+        match best {
+            Some((_, n)) => format!("near {n} on {}", fl.name),
+            None => format!("on {}", fl.name),
+        }
+    }
+
+    fn link_status(&self) -> link::Status {
+        let wifi = match &self.engine.movement {
+            Movement::Moving(_) => 2,
+            Movement::NoUnusualVariation(_) => 1,
+            _ => 0,
+        };
+        let sound = match &self.engine.sound_motion {
+            SoundMotion::Moving(..) => 2,
+            SoundMotion::Still => 1,
+            _ => 0,
+        };
+        let who = match self.current_who().map(|v| v.who) {
+            Some(Who::Person(_)) => "person",
+            Some(Who::Pet(_)) => "pet",
+            Some(Who::Other(_)) => "other",
+            _ => "unknown",
+        };
+        let fi = self.computer_floor().unwrap_or(self.floor_idx);
+        let place = if wifi == 2 || sound == 2 { self.blob_for(fi).map(|b| self.place_near(fi, b.x, b.y).replace("this computer", &self.device_name())).unwrap_or_else(|| "somewhere in the house".into()) } else { String::new() };
+        let plan = self.house.as_ref().map(|h| analysis::team::plan_fingerprint(&h.floors));
+        let pos = self.computer_floor().and_then(|i| {
+            let f = &self.house.as_ref()?.floors[i];
+            f.computer.map(|c| (f.level, c.0, c.1))
+        });
+        let ring_m = match &self.engine.sound_motion {
+            SoundMotion::Moving(_, r) => Some(*r),
+            _ => None,
+        };
+        link::Status { name: self.device_name(), wifi, sound, who: who.into(), place, armed: self.away.phase(now_ms()) != Phase::Disarmed, covered_pct: self.coverage_percent(), plan, pos, ring_m }
+    }
+
+    fn link_tick(&mut self, ctx: &egui::Context) {
+        let Some(l) = self.house.as_ref().map(|h| h.link.clone()) else { return };
+        self.linkrt.sync(&l);
+        self.linkrt.poll();
+        if !self.linkrt.running() {
+            return;
+        }
+        let st = self.link_status();
+        self.linkrt.send_status(st);
+        self.sync_tick();
+        for a in std::mem::take(&mut self.linkrt.alerts) {
+            self.add_alert_ex(ctx, "linked", &format!("{}: {}", a.name, a.summary), vec![format!("Sent by your linked device '{}' ({})", a.name, a.kind)], a.confidence, false);
+        }
+        if let Some(cmd) = self.linkrt.arm_command.take() {
+            if l.share_arming {
+                match cmd {
+                    Some(g) => self.arm_ex(true, Some(g as u64 * 1000)),
+                    None => self.disarm_ex(true),
+                }
+            }
+        }
+    }
+
+    /// Keep the house plan the same on all linked devices: the newest edited plan wins.
+    fn sync_tick(&mut self) {
+        let Some(h) = self.house.as_mut() else { return };
+        let share = h.link.share_plan;
+        let layout = storage::sync::has_layout(&h.floors);
+        let fp = if layout { analysis::team::plan_fingerprint(&h.floors) } else { String::new() };
+        let own_spots = h.floors.iter().map(|f| f.spots.iter().filter(|s| s.source.is_none()).count()).sum::<usize>();
+        let key = format!("{fp}:{own_spots}");
+        let mut dirty = false;
+        if layout && key != h.plan_fp_seen {
+            h.plan_fp_seen = key.clone();
+            h.plan_rev = now_ms();
+            dirty = true;
+        }
+        let rev = h.plan_rev;
+        let name = if h.link.device_name.trim().is_empty() { "a linked device".to_string() } else { h.link.device_name.trim().to_string() };
+        self.linkrt.set_local(if layout { rev } else { 0 }, &fp);
+        if share && layout {
+            if self.sync_key.as_ref() != Some(&(rev, fp.clone(), own_spots)) {
+                let plan = storage::sync::export(&h.floors, &name, rev);
+                if let Ok(bytes) = serde_json::to_vec(&plan) {
+                    self.linkrt.set_offer(rev, &fp, &bytes);
+                    self.sync_key = Some((rev, fp.clone(), own_spots));
+                }
+            }
+        } else {
+            self.linkrt.clear_offer();
+            self.sync_key = None;
+        }
+        if dirty {
+            self.save();
+        }
+        self.linkrt.tick_sync(share);
+        if let Some((rev, bytes)) = self.linkrt.completed.take() {
+            if share {
+                if let Ok(plan) = serde_json::from_slice::<storage::sync::SharedPlan>(&bytes) {
+                    if !plan.is_empty() && plan.rev == rev {
+                        self.adopt_shared(plan);
+                    }
+                }
+            }
+        }
+    }
+
+    fn adopt_shared(&mut self, plan: storage::sync::SharedPlan) {
+        let Some(h) = self.house.as_mut() else { return };
+        if plan.rev <= h.plan_rev && storage::sync::has_layout(&h.floors) {
+            return;
+        }
+        self.sync_undo = Some(h.floors.clone());
+        let rep = storage::sync::merge(&mut h.floors, &plan);
+        h.plan_rev = plan.rev;
+        let fp = analysis::team::plan_fingerprint(&h.floors);
+        let own = h.floors.iter().map(|f| f.spots.iter().filter(|s| s.source.is_none()).count()).sum::<usize>();
+        h.plan_fp_seen = format!("{fp}:{own}");
+        self.sync_note = format!("House plan updated from {}: {} floors added, {} of its Wi-Fi measurements taken. Undo is in Settings.", plan.origin, rep.floors_added, rep.spots_taken);
+        self.status = self.sync_note.clone();
+        self.sync_key = None;
+        self.save();
+        self.refresh_derived();
+    }
+
+    fn best_spot_tip(&self) -> String {
+        let (Some(h), Some(fi)) = (self.house.as_ref(), self.computer_floor()) else { return "Mark where this computer is first.".into() };
+        let fl = &h.floors[fi];
+        let Some(area) = mapped_area(fl) else { return "Map more of the floor first (at least about 4 by 3 metres).".into() };
+        let cur = self.coverage_percent().unwrap_or(0.0);
+        let cands: Vec<(f32, f32)> = fl.spots.iter().map(|s| (s.x, s.y)).collect();
+        match analysis::coverage::best_spot(&cands, &self.derived.ap_fits, area, area) {
+            Some((p, pct)) if pct >= cur + 5.0 => format!("Moving the computer {} would watch about {pct:.0}% of the floor instead of {cur:.0}%. Then use Mark this computer. This is a guess.", self.place_near(fi, p.0, p.1)),
+            _ => format!("Nowhere you mapped would watch clearly more than the {cur:.0}% it watches now. To watch more rooms, use another device in them."),
+        }
+    }
+
+    fn link_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Link my other devices (optional)").strong());
+        ui.label(RichText::new("Off by default. Use it only if you want several of your own devices to watch different rooms and share what they see. Only short summaries are shared (movement yes or no, who, roughly where, alerts, and Arm or Disarm). It stays on your home network: nothing goes to the internet, and any address that is not on your local network is refused. Everything is encrypted with a key that only your paired devices have.").small().color(Color32::from_gray(110)));
+        let Some(h) = &mut self.house else { return };
+        let mut dirty = false;
+        let mut undone = false;
+        dirty |= ui.checkbox(&mut h.link.enabled, "Link with my other devices").changed();
+        if h.link.enabled {
+            ui.horizontal(|ui| {
+                ui.label("name of this device");
+                dirty |= ui.add(egui::TextEdit::singleline(&mut h.link.device_name).hint_text("e.g. Kitchen laptop").desired_width(160.0)).changed();
+                ui.label("port");
+                dirty |= ui.add(egui::DragValue::new(&mut h.link.port).range(1024..=65000)).changed();
+            });
+            if link::Key::from_hex(&h.link.key_hex).is_none() {
+                ui.label("Step 1. On ONE device, create a pairing code. On the others, type that code in.");
+                if ui.button("Create a new pairing code").clicked() {
+                    h.link.key_hex = link::Key::generate().to_hex();
+                    dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.link_code_input).hint_text("code from your other device").desired_width(300.0));
+                    if ui.button("Use this code").clicked() {
+                        match link::Key::from_code(&self.link_code_input) {
+                            Some(k) => {
+                                h.link.key_hex = k.to_hex();
+                                self.link_code_input.clear();
+                                dirty = true;
+                            }
+                            None => self.status = "That code is not right. Check it for typing mistakes.".into(),
+                        }
+                    }
+                });
+            } else {
+                if let Some(k) = link::Key::from_hex(&h.link.key_hex) {
+                    ui.label("Pairing code (type it on your other devices, and keep it private):");
+                    ui.add(egui::Label::new(RichText::new(k.to_code()).monospace()).selectable(true));
+                }
+                ui.label("Step 2. Addresses of your other devices on this network, one per line (for example 192.168.1.20). One side is enough: the other learns the address when it hears from you.");
+                if self.link_peers_text.is_empty() && !h.link.peers.is_empty() {
+                    self.link_peers_text = h.link.peers.join("\n");
+                }
+                if ui.add(egui::TextEdit::multiline(&mut self.link_peers_text).desired_rows(2).desired_width(300.0)).changed() {
+                    h.link.peers = self.link_peers_text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                    dirty = true;
+                }
+                dirty |= ui.checkbox(&mut h.link.share_arming, "Arming or disarming Away mode here does the same on my linked devices").changed();
+                dirty |= ui.checkbox(&mut h.link.share_plan, "Share my house plan and Wi-Fi measurements with linked devices, and take theirs (the newest edit wins)").changed();
+                if let Some(u) = &self.sync_undo {
+                    if ui.button("Undo the last plan sync").clicked() {
+                        h.floors = u.clone();
+                        h.plan_rev = now_ms();
+                        self.sync_undo = None;
+                        self.sync_note = "The last plan sync was undone.".into();
+                        self.sync_key = None;
+                        dirty = true;
+                        undone = true;
+                    }
+                }
+                if ui.button("Forget this pairing").clicked() {
+                    h.link.key_hex.clear();
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(e) = &self.linkrt.error {
+            ui.colored_label(Color32::from_rgb(160, 60, 40), e.as_str());
+        }
+        for b in &self.linkrt.bad_peers {
+            ui.colored_label(Color32::from_rgb(160, 60, 40), b.as_str());
+        }
+        if self.linkrt.running() {
+            ui.label(format!("Linked and listening on port {}. Devices heard from:", self.linkrt.running_port()));
+            if self.linkrt.peers.is_empty() {
+                ui.label("-- none yet");
+            }
+            for p in self.linkrt.peers.values() {
+                let (name, mv, cov) = p.status.as_ref().map_or(("?".to_string(), String::new(), String::new()), |s| (s.name.clone(), if s.wifi == 2 || s.sound == 2 { format!(" | movement {}", s.place) } else { " | quiet".to_string() }, s.covered_pct.map_or(String::new(), |c| format!(" | watches about {c:.0}% of its floor"))));
+                ui.label(format!("{name} ({}) heard {} s ago{mv}{cov}", p.from.ip(), p.last.elapsed().as_secs()));
+            }
+        }
+        if !self.sync_note.is_empty() {
+            ui.label(RichText::new(self.sync_note.as_str()).small());
+        }
+        if dirty {
+            self.save();
+        }
+        if undone {
+            self.refresh_derived();
+        }
+    }
+}
+
+struct TeamPeer {
+    name: String,
+    x: f32,
+    y: f32,
+    ring: Option<f32>,
 }

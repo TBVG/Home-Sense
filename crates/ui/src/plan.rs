@@ -58,6 +58,10 @@ pub struct PlanData<'a> {
     /// Access points whose position was estimated from the mapping walk.
     pub aps: &'a [ApFit],
     pub detail: bool,
+    /// Which parts of the floor this computer can watch (None when hidden).
+    pub coverage: Option<&'a analysis::coverage::Grid>,
+    /// Other linked devices on this floor: name, x, y.
+    pub peers: &'a [(String, f32, f32)],
     /// Draw text labels (off in the compact stacked view).
     pub labels: bool,
 }
@@ -109,6 +113,27 @@ pub fn kind_color(k: ObjectKind) -> Color32 {
 
 pub fn draw_floor(p: &Painter, map: &dyn Fn(f32, f32) -> Pos2, px_per_m: f32, d: &PlanData) {
     let f = d.floor;
+
+    // other linked devices that share this plan
+    for (name, x, y) in d.peers {
+        let c = map(*x, *y);
+        let r = 7.0;
+        p.add(Shape::convex_polygon(vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c + egui::vec2(-r, 0.0)], Color32::from_rgb(40, 110, 200), Stroke::new(1.5, Color32::WHITE)));
+        p.text(c + egui::vec2(0.0, r + 8.0), Align2::CENTER_CENTER, name, FontId::proportional(11.0), Color32::from_rgb(30, 80, 160));
+    }
+
+    // which parts of the floor this computer can watch: green where watched, a faint grey where it is blind
+    if let Some(g) = d.coverage {
+        for j in 0..g.ny {
+            for i in 0..g.nx {
+                let (xa, ya) = (g.x0 + i as f32 * g.cell, g.y0 + j as f32 * g.cell);
+                let r = egui::Rect::from_two_pos(map(xa, ya), map(xa + g.cell, ya + g.cell));
+                let v = g.v[j * g.nx + i];
+                let col = if v >= 0.15 { Color32::from_rgba_unmultiplied(70, 180, 100, (30.0 + 70.0 * v) as u8) } else { Color32::from_rgba_unmultiplied(110, 110, 110, 40) };
+                p.rect_filled(r, 0.0, col);
+            }
+        }
+    }
 
     // walls and furniture the user placed (underneath the measured overlays)
     for w in d.walls {
