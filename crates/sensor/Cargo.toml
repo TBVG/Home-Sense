@@ -1,0 +1,11 @@
+[package]
+name = "home-sensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless Wi-Fi sensor: joins your linked devices and shares what its Wi-Fi sees. No window, no sound."
+
+[dependencies]
+link = { path = "../link" }
+scanner = { path = "../scanner" }
+analysis = { path = "../analysis" }

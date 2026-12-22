@@ -14,6 +14,8 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +30,8 @@ const MAX_PACKET: usize = 1400;
 const MAX_AGE_MS: u64 = 120_000;
 const MAX_LEARNED_PEERS: usize = 16;
 const MAX_PACKETS_PER_SEC: u32 = 100;
+/// Most Wi-Fi link readings one message may carry.
+pub const MAX_LINKS: usize = 32;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -125,6 +129,17 @@ impl Key {
         }
         Some(Key(k))
     }
+
+    /// A scrambled name for a router, the same on every paired device and unreadable to anyone else.
+    /// Devices compare these instead of real router addresses, so the names and addresses of the neighbours'
+    /// networks never leave the device that saw them.
+    pub fn router_id(&self, bssid: &str) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("any key length is accepted");
+        mac.update(b"home-sense/router-id/v1\0");
+        mac.update(bssid.trim().to_ascii_lowercase().as_bytes());
+        let out = mac.finalize().into_bytes();
+        out[..4].iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 // ------------------------------------------------------------------ messages
@@ -159,10 +174,49 @@ pub struct AlertMsg {
     pub confidence: f32,
 }
 
+/// How disturbed one Wi-Fi link looks on this device. `id` is a scrambled router name (see `Key::router_id`),
+/// `z` is how far above that link's own normal jumpiness it is right now (0 = normal, 2.5 or more = disturbed).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LinkReading {
+    pub id: String,
+    pub z: f32,
+}
+
+/// Build a `WifiLinks` message from (router address, disturbance) pairs. Addresses are scrambled here, readings are
+/// rounded, and only the most disturbed `MAX_LINKS` are kept so the message always fits in one packet.
+///
+/// `noisy` lists routers this device has learned to distrust (their link looks disturbed most of the time, like a phone
+/// hotspot or a neighbour's flaky router), already scrambled with `Key::router_id`. Other devices use it to ignore them.
+pub fn wifi_links_msg(key: &Key, readings: &[(String, f32)], noisy: &[String]) -> Msg {
+    let mut v: Vec<LinkReading> = readings
+        .iter()
+        .filter(|(_, z)| z.is_finite())
+        .map(|(b, z)| LinkReading { id: key.router_id(b), z: (z.clamp(-10.0, 50.0) * 10.0).round() / 10.0 })
+        .collect();
+    v.sort_by(|a, b| b.z.total_cmp(&a.z));
+    v.truncate(MAX_LINKS);
+    Msg::WifiLinks { links: v, noisy: noisy.iter().filter(|id| valid_id(id)).take(MAX_LINKS).cloned().collect() }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn valid_links(links: &[LinkReading]) -> bool {
+    links.len() <= MAX_LINKS && links.iter().all(|l| l.z.is_finite() && valid_id(&l.id))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t")]
 pub enum Msg {
     Status(Status),
+    /// Short Wi-Fi summary: how disturbed each of this device's links looks. Never raw signal values or router names.
+    WifiLinks {
+        links: Vec<LinkReading>,
+        /// Scrambled names of routers this device has learned to distrust. Older devices leave it out.
+        #[serde(default)]
+        noisy: Vec<String>,
+    },
     Alert(AlertMsg),
     Arm { grace_secs: u32 },
     Disarm,
@@ -230,6 +284,11 @@ pub fn decode(key: &Key, own: SenderId, packet: &[u8], at_ms: u64, last: &mut Ha
         return Err(LinkError::Replay);
     }
     let msg: Msg = serde_json::from_slice(&plain[16..]).map_err(|_| LinkError::Format)?;
+    if let Msg::WifiLinks { links, noisy } = &msg {
+        if !valid_links(links) || noisy.len() > MAX_LINKS || !noisy.iter().all(|id| valid_id(id)) {
+            return Err(LinkError::Format);
+        }
+    }
     last.insert(sender, counter);
     Ok((sender, msg))
 }
@@ -449,5 +508,93 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(back.expect("a should hear b").msg, Msg::Disarm);
+    }
+
+    /// MATH CHECK: the scrambled router name is the same for the same key (any letter case), different for another key
+    /// or another router, is 8 hex characters, and does not contain the address.
+    #[test]
+    fn math_check_router_id() {
+        let (k, other) = (Key::generate(), Key::generate());
+        let a = k.router_id("AA:BB:CC:DD:EE:01");
+        assert_eq!(a, k.router_id("aa:bb:cc:dd:ee:01"));
+        assert_ne!(a, k.router_id("aa:bb:cc:dd:ee:02"));
+        assert_ne!(a, other.router_id("aa:bb:cc:dd:ee:01"));
+        assert_eq!(a.len(), 8);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(!a.contains("aa:bb"));
+    }
+
+    /// MATH CHECK: a Wi-Fi summary survives encryption, carries only scrambled names, keeps the most disturbed links
+    /// first, and even 100 readings fit in one packet.
+    #[test]
+    fn math_check_wifi_links_roundtrip_and_size() {
+        let k = Key::generate();
+        let readings: Vec<(String, f32)> = (0..100).map(|i| (format!("aa:bb:cc:dd:{:02x}:{:02x}", i / 16, i % 16), i as f32 * 0.37 - 5.0)).collect();
+        let msg = wifi_links_msg(&k, &readings, &[]);
+        let Msg::WifiLinks { links, .. } = &msg else { panic!("wrong kind") };
+        assert_eq!(links.len(), MAX_LINKS);
+        assert!(links[0].z >= links[1].z);
+        let pkt = encode(&k, [3u8; 8], 5, 2_000_000, &msg);
+        assert!(pkt.len() <= MAX_PACKET, "packet is {} bytes", pkt.len());
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(!json.contains("aa:bb"), "an address leaked: {json}");
+        let mut last = HashMap::new();
+        let (_, got) = decode(&k, [1u8; 8], &pkt, 2_000_000, &mut last).unwrap();
+        assert_eq!(got, msg);
+    }
+
+    /// MATH CHECK: a paired-but-misbehaving device cannot send a malformed summary: too many links, a bad name or a
+    /// non-number reading is refused.
+    #[test]
+    fn math_check_wifi_links_rejects_bad_input() {
+        let k = Key::generate();
+        let at = 3_000_000;
+        let send = |links: Vec<LinkReading>, c: u64| {
+            let pkt = encode(&k, [4u8; 8], c, at, &Msg::WifiLinks { links, noisy: vec![] });
+            decode(&k, [1u8; 8], &pkt, at, &mut HashMap::new())
+        };
+        let ok = |i: usize| LinkReading { id: format!("{i:08x}"), z: 1.0 };
+        assert!(send((0..MAX_LINKS).map(ok).collect(), 1).is_ok());
+        assert_eq!(send((0..MAX_LINKS + 1).map(ok).collect(), 2).unwrap_err(), LinkError::Format);
+        assert_eq!(send(vec![LinkReading { id: "not-hex!".into(), z: 1.0 }], 3).unwrap_err(), LinkError::Format);
+        assert_eq!(send(vec![LinkReading { id: "0000000a".into(), z: f32::NAN }], 4).unwrap_err(), LinkError::Format);
+    }
+
+    /// MATH CHECK: after the pairing code is replaced, the old key can neither read nor send anything: a lost device that
+    /// still has the old key is locked out, and the new code round-trips through its typed form.
+    #[test]
+    fn math_check_replaced_key_locks_out_old_key() {
+        let (old, new) = (Key::generate(), Key::generate());
+        assert_ne!(old.0, new.0);
+        let at = 5_000_000;
+        // a lost device (old key) sends: devices on the new key refuse it
+        let from_lost = encode(&old, [7u8; 8], 1, at, &status());
+        assert_eq!(decode(&new, [1u8; 8], &from_lost, at, &mut HashMap::new()).unwrap_err(), LinkError::Decrypt);
+        // a device on the new key sends: the lost device cannot read it
+        let from_new = encode(&new, [8u8; 8], 1, at, &status());
+        assert_eq!(decode(&old, [1u8; 8], &from_new, at, &mut HashMap::new()).unwrap_err(), LinkError::Decrypt);
+        // the new code typed on another device gives the same key, and router names match across the two
+        let typed = Key::from_code(&new.to_code()).expect("code is valid");
+        assert!(typed == new);
+        assert_eq!(typed.router_id("aa:bb:cc:dd:ee:01"), new.router_id("aa:bb:cc:dd:ee:01"));
+        assert_ne!(old.router_id("aa:bb:cc:dd:ee:01"), new.router_id("aa:bb:cc:dd:ee:01"));
+    }
+
+    /// MATH CHECK: the list of distrusted routers travels with the summary, bad names in it are refused, and a message from
+    /// an older device that has no such list still reads fine.
+    #[test]
+    fn math_check_noisy_list() {
+        let k = Key::generate();
+        let at = 4_000_000;
+        let noisy = vec![k.router_id("aa:bb:cc:dd:ee:09")];
+        let msg = wifi_links_msg(&k, &[("aa:bb:cc:dd:ee:01".to_string(), 0.2)], &noisy);
+        let pkt = encode(&k, [5u8; 8], 1, at, &msg);
+        let (_, got) = decode(&k, [1u8; 8], &pkt, at, &mut HashMap::new()).unwrap();
+        assert!(matches!(&got, Msg::WifiLinks { noisy: n, .. } if *n == noisy));
+        let bad = Msg::WifiLinks { links: vec![], noisy: vec!["zz".into()] };
+        let pkt = encode(&k, [5u8; 8], 2, at, &bad);
+        assert_eq!(decode(&k, [1u8; 8], &pkt, at, &mut HashMap::new()).unwrap_err(), LinkError::Format);
+        let old: Msg = serde_json::from_str(r#"{"t":"WifiLinks","links":[{"id":"0000000a","z":1.0}]}"#).unwrap();
+        assert!(matches!(old, Msg::WifiLinks { noisy, .. } if noisy.is_empty()));
     }
 }

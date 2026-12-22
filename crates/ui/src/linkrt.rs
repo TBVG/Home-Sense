@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The running link with your other devices, as the app sees it. Off unless the house has it switched on.
 
-use link::{AlertMsg, Key, Msg, Node, Status};
+use link::{AlertMsg, Key, LinkReading, Msg, Node, Status};
 use link::transfer::{b64_decode, b64_encode, pack, Assembler};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -12,6 +12,11 @@ pub struct Peer {
     pub from: SocketAddr,
     pub last: Instant,
     pub status: Option<Status>,
+    /// Latest Wi-Fi link summary from this device, and when it arrived.
+    pub links: Vec<LinkReading>,
+    /// Routers that device has learned to distrust (scrambled names).
+    pub noisy: Vec<String>,
+    pub links_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -22,6 +27,9 @@ pub struct LinkRuntime {
     pub alerts: Vec<AlertMsg>,
     pub arm_command: Option<Option<u32>>,
     last_send: Option<Instant>,
+    last_links: Option<Instant>,
+    /// What this device has learned about which routers cannot be trusted.
+    learner: analysis::wifiteam::Learner,
     pub error: Option<String>,
     pub bad_peers: Vec<String>,
     // sharing the house plan
@@ -137,11 +145,16 @@ impl LinkRuntime {
         let Some(n) = &self.node else { return };
         while let Some(r) = n.try_recv() {
             let id: String = r.sender.iter().map(|b| format!("{b:02x}")).collect();
-            let p = self.peers.entry(id).or_insert(Peer { from: r.from, last: Instant::now(), status: None });
+            let p = self.peers.entry(id).or_insert(Peer { from: r.from, last: Instant::now(), status: None, links: vec![], noisy: vec![], links_at: None });
             p.from = r.from;
             p.last = Instant::now();
             match r.msg {
                 Msg::Status(s) => p.status = Some(s),
+                Msg::WifiLinks { links, noisy } => {
+                    p.links = links;
+                    p.noisy = noisy;
+                    p.links_at = Some(Instant::now());
+                }
                 Msg::Alert(a) => self.alerts.push(a),
                 Msg::Arm { grace_secs } => self.arm_command = Some(Some(grace_secs)),
                 Msg::Disarm => self.arm_command = Some(None),
@@ -197,6 +210,51 @@ impl LinkRuntime {
         }
     }
 
+    /// Tell the other devices how disturbed this device's Wi-Fi links look, every two seconds. Router names are scrambled.
+    pub fn send_wifi_links(&mut self, key: &Key, readings: &[(String, f32)]) {
+        let Some(n) = &self.node else { return };
+        if readings.is_empty() {
+            return;
+        }
+        if self.last_links.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) {
+            self.last_links = Some(Instant::now());
+            let ids: Vec<(String, f32)> = readings.iter().map(|(b, z)| (key.router_id(b), *z)).collect();
+            self.learner.observe(&ids);
+            n.send(link::wifi_links_msg(key, readings, &self.learner.noisy()));
+        }
+    }
+
+    /// This device's Wi-Fi links and those other devices sent in the last 6 seconds, combined. The number is how many
+    /// devices took part (this one included).
+    pub fn team_wifi(&self, key: &Key, own: &[(String, f32)]) -> (analysis::wifiteam::TeamWifi, usize) {
+        let own_ids: Vec<(String, f32)> = own.iter().filter(|(_, z)| z.is_finite()).map(|(b, z)| (key.router_id(b), *z)).collect();
+        let fresh: Vec<(&String, Vec<(String, f32)>, &Vec<String>)> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.links_at.map_or(false, |t| t.elapsed() < Duration::from_secs(6)))
+            .map(|(id, p)| (id, p.links.iter().map(|l| (l.id.clone(), l.z)).collect(), &p.noisy))
+            .collect();
+        let own_noisy = self.learner.noisy();
+        let mut devs = vec![analysis::wifiteam::DeviceLinks { device: "this device", links: &own_ids, noisy: &own_noisy }];
+        for (id, l, n) in &fresh {
+            devs.push(analysis::wifiteam::DeviceLinks { device: id.as_str(), links: l, noisy: n });
+        }
+        (analysis::wifiteam::combine(&devs), devs.len())
+    }
+
+    /// Forget everything heard from other devices (used when the pairing code is replaced).
+    pub fn reset_peers(&mut self) {
+        self.peers.clear();
+        self.learner = Default::default();
+        self.bad_peers.clear();
+        self.alerts.clear();
+        self.arm_command = None;
+        self.rx = None;
+        self.receiving = None;
+        self.completed = None;
+        self.send_queue.clear();
+    }
+
     pub fn send(&self, m: Msg) {
         if let Some(n) = &self.node {
             n.send(m);
@@ -212,5 +270,35 @@ impl LinkRuntime {
             .filter(|s| s.wifi == 2 || s.sound == 2)
             .map(|s| (s.name.clone(), s.place.clone()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LOGIC CHECK (no network): this device sees one of two links disturbed, another device sees the other one disturbed.
+    /// Alone neither has enough to say anyone is moving; together the team does. The other device's links arrive the way
+    /// they travel (scrambled with the shared key), and a device that stopped reporting 10 seconds ago is not counted.
+    #[test]
+    fn logic_check_two_devices_each_see_a_little() {
+        let key = Key::generate();
+        let mut rt = LinkRuntime::default();
+        let own = vec![("aa:aa:aa:aa:aa:01".to_string(), 3.2), ("aa:aa:aa:aa:aa:02".to_string(), 0.3)];
+        // the other device saw the opposite: router 02 disturbed, router 01 quiet
+        let Msg::WifiLinks { links, .. } = link::wifi_links_msg(&key, &[("AA:AA:AA:AA:AA:01".to_string(), 0.4), ("aa:aa:aa:aa:aa:02".to_string(), 3.6)], &[]) else { panic!() };
+        let addr: SocketAddr = "192.168.1.20:47321".parse().unwrap();
+        rt.peers.insert("peer".into(), Peer { from: addr, last: Instant::now(), status: None, links, noisy: vec![], links_at: Some(Instant::now()) });
+
+        let (alone, n_alone) = LinkRuntime::default().team_wifi(&key, &own);
+        assert!(n_alone == 1 && !alone.moving, "one device with one disturbed link must not call movement");
+
+        let (team, n) = rt.team_wifi(&key, &own);
+        assert_eq!(n, 2);
+        assert!(team.moving && team.flagged == 2 && team.usable == 4 && team.devices_flagging == 2, "{team:?}");
+
+        rt.peers.get_mut("peer").unwrap().links_at = Instant::now().checked_sub(Duration::from_secs(10));
+        let (stale, n_stale) = rt.team_wifi(&key, &own);
+        assert!(n_stale == 1 && !stale.moving, "an old report must not count");
     }
 }

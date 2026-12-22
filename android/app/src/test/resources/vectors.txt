@@ -1,0 +1,10 @@
+code AMFB-CGA7-EYWT-IO2C-JFIF-OXTF-NRZX-VAMI-R6LJ-3JFL-WK44-BR6O-2XOP-BJQ
+hex 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
+rid AA:BB:CC:DD:EE:01 6ac7c2fa
+rid aa:bb:cc:dd:ee:01 6ac7c2fa
+rid 00:11:22:33:44:55 f5c14b3b
+rid f4:6d:04:9a:b2:7c 457c1fb6
+json_status {"t":"Status","name":"Kitchen \"laptop\"","wifi":2,"sound":1,"who":"person","place":"near the door","armed":true,"covered_pct":61.0,"plan":"abc","pos":[0,1.0,2.0],"ring_m":2.5}
+packet_status 010102030405060708d1329564851affcf5542c7f5ac27542261a3d8be8dd22bc007366a869d4287e3a5dd740f08c0dc300319ed54431f2d46a0deee8e6af3987f9cdabd1d34a365b465676f7ed28847f89fcdd3eb5d594f6a2b83ede1db56ad696861aa6acb69babbbb75c4134812046d818c8b992047dc5151153d704dcd58c9334d803d41e2ba3b4cb60c61de69a65229d757035d9e3ca29d3f638f3ec8f4e7e8fd371a4990aa4d685628a6e733b11a128b3c2364271514d480dc3419fbe5ff2bb26e23b58a9fa2ce853ee58a880e8b9777dc94c0e53652c8364d1a50a3327616632795
+json_links {"t":"WifiLinks","links":[{"id":"6ac7c2fa","z":3.4},{"id":"fa4edccd","z":0.2}],"noisy":["f5c14b3b"]}
+packet_links 010102030405060708bb0e9df7938270bc64eb2594191af70b9e87045734408edc3104878bf45700c44397464e776c911d72817b737e1c8efc9c4d1d92fcad1b7b3cbff29a8fd6ba017fe4a31d97f5ca9261d414ab2ea918999505ca4dd3d4df9aa7781dfc507a22e34a7f105999cc6d48fea7535db5eef520451207be3492857514dcbbbb1917904d720e70140591ef0722dfcc4e416207ed

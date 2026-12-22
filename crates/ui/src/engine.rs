@@ -201,6 +201,11 @@ impl Engine {
         Some((self.fast.bssid.clone()?, ((e.z - 2.0) / 6.0).clamp(0.0, 1.0)))
     }
 
+    /// How disturbed each Wi-Fi link this device can hear looks right now (see `analysis::monitor::link_readings`).
+    pub fn wifi_link_readings(&self, now_ms: u64) -> Vec<(String, f32)> {
+        analysis::monitor::link_readings(&self.live, &self.fast, self.fast_evidence.as_ref(), now_ms)
+    }
+
     pub fn clear_live(&mut self) {
         self.live.clear();
         self.fast.clear();

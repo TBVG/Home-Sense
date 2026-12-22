@@ -117,8 +117,14 @@ struct App {
     sync_note: String,
     sync_key: Option<(u64, String, usize)>,
     linkrt: linkrt::LinkRuntime,
+    /// Wi-Fi evidence combined across linked devices, when at least two devices are sharing it.
+    team_wifi: Option<analysis::wifiteam::TeamWifi>,
+    /// Follows the movement over time on each floor, so the drawn spot is steadier than any single guess.
+    tracks: std::cell::RefCell<std::collections::HashMap<usize, analysis::track::Tracker>>,
     spot_tip: Option<String>,
     link_code_input: String,
+    /// Waiting for the second click that replaces the pairing code.
+    rekey_confirm: bool,
     link_peers_text: String,
     pending_teach: Option<WhoLabel>,
     episode: Option<Episode>,
@@ -165,7 +171,7 @@ impl App {
             store: None, screen: Screen::Consent, state: AppState::default(), consent_check: false,
             engine: Engine::new(&cc.egui_ctx), houses: vec![], house: None, floor_idx: 0, paused: false,
             tool: Tool::None, capture: None, room_scan_target: None, status: String::new(),
-            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, show_coverage: false, sync_undo: None, sync_note: String::new(), sync_key: None, linkrt: Default::default(), spot_tip: None, link_code_input: String::new(), link_peers_text: String::new(), pending_teach: None, episode: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
+            show_settings: false, show_signals: false, show_houses: false, stacked: false, show_layout: true, show_barriers: true, show_aps: true, show_coverage: false, sync_undo: None, sync_note: String::new(), sync_key: None, linkrt: Default::default(), team_wifi: None, tracks: Default::default(), spot_tip: None, link_code_input: String::new(), rekey_confirm: false, link_peers_text: String::new(), pending_teach: None, episode: None, selected_object: None, wall_start: None, away: AwayMonitor::new(), banner: None, health_msg: None, health_notified: false, events_seen: 0, last_tick: std::time::SystemTime::now(), last_heartbeat: std::time::Instant::now(), restore_gap: None, away_classes: vec![], away_classes_scan: u64::MAX, alerts_open: false, view3d: true, cam: view3d::Camera::default(),
             wizard: false, wizard_floor: String::new(), wizard_sound: false, wizard_level: 0, muted: false, duty_epoch: std::time::Instant::now(), sound_off_reason: String::new(), force_audio_until: None, pending_scan: None, guided_since: None,
             new_floor_name: String::new(), new_floor_level: 0, new_house_name: String::new(), rename_buf: String::new(),
             spot_label: String::new(), selected_opening: None, confirm: None,
@@ -861,7 +867,7 @@ impl App {
                 ui.colored_label(Color32::from_rgb(160, 60, 40), format!("Wi-Fi: {e}"));
             }
             let src = if self.engine.fast_active() { ", fast link" } else { ", scans" };
-            let mv = match &self.engine.movement {
+            let mv = match &self.effective_movement() {
                 Movement::Unknown(r) => format!("house movement (Wi-Fi{src}): -- ({r})"),
                 Movement::NoUnusualVariation(c) => format!("house movement (Wi-Fi{src}): none unusual ({:.0}%)", c * 100.0),
                 Movement::Moving(c) => format!("house movement (Wi-Fi{src}): movement somewhere in the house, location unknown ({:.0}%)", c * 100.0),
@@ -873,6 +879,14 @@ impl App {
             if self.linkrt.running() {
                 let online = self.linkrt.peers.values().filter(|p| p.last.elapsed().as_secs() < 15).count();
                 ui.label(RichText::new(format!("linked devices online: {online}")).color(g));
+                if let Some(t) = &self.team_wifi {
+                    let text = if t.router_side {
+                        "Wi-Fi teamwork: one router changed on every device, so it is not counted as movement".to_string()
+                    } else {
+                        format!("Wi-Fi teamwork: {} of {} links disturbed{}", t.flagged, t.usable, if t.ignored_routers > 0 { format!(" ({} noisy router(s) ignored)", t.ignored_routers) } else { String::new() })
+                    };
+                    ui.label(RichText::new(text).color(g));
+                }
                 if let Some(r) = &self.linkrt.receiving {
                     ui.label(RichText::new(r.as_str()).color(Color32::from_rgb(160, 90, 20)));
                 }
@@ -1219,7 +1233,30 @@ impl App {
 
     /// The movement / breathing cloud for floor `fi`: a probability map built from the Wi-Fi links that are being
     /// disturbed and the sound distance. With little evidence it falls back to a ring at the sound distance.
+    /// Where the movement is on this floor: the newest guess, smoothed over time. A distance ring (sound only) is shown
+    /// as it is, because a ring is not a place that can be followed.
     fn blob_for(&self, fi: usize) -> Option<Blob> {
+        let raw = self.blob_raw(fi);
+        let mut tracks = self.tracks.borrow_mut();
+        let tracker = tracks.entry(fi).or_default();
+        let obs: Option<&[(f32, f32, f32)]> = match &raw {
+            Some(b) if b.ring.is_none() => Some(&b.cells[..]),
+            _ => None,
+        };
+        let tracked = tracker.step(now_ms(), obs).cloned();
+        match (raw, tracked) {
+            (Some(mut b), Some(t)) if b.ring.is_none() => {
+                b.x = t.cx;
+                b.y = t.cy;
+                b.radius_m = t.spread_m;
+                b.cells = t.cells;
+                Some(b)
+            }
+            (raw, _) => raw,
+        }
+    }
+
+    fn blob_raw(&self, fi: usize) -> Option<Blob> {
         let h = self.house.as_ref()?;
         let fl = h.floors.get(fi)?;
         let (l, lsig) = match fl.computer {
@@ -1234,7 +1271,7 @@ impl App {
             }
         };
         let v = &self.engine.vitals_out;
-        let wifi_moving = matches!(self.engine.movement, Movement::Moving(_));
+        let wifi_moving = matches!(self.effective_movement(), Movement::Moving(_));
         let (sound_range, kind, _conf) = match &self.engine.sound_motion {
             SoundMotion::Moving(c, r) => (Some(*r), "movement", *c),
             _ if v.breathing.is_some() || v.heart.is_some() => (v.range_m, "periodic motion (possible breathing)", v.breathing.or(v.heart).map_or(0.1, |b| b.1)),
@@ -1767,8 +1804,9 @@ impl App {
         let sound_on = self.house.as_ref().map_or(false, |h| h.sound_enabled) && !self.muted;
         let ops: Vec<OpeningState> = self.away_classes.iter().map(|(id, name, c)| OpeningState { id, name, class: *c }).collect();
         let settings = self.house.as_ref().map(|h| h.away.clone()).unwrap_or_default();
+        let mv_now = self.effective_movement();
         let alerts = self.away.update(
-            &Inputs { now_ms: now, scan_seq: self.engine.live.scans, movement: &self.engine.movement, new_changes: &new_events, sound_ready: sound_on && matches!(self.engine.audio_status, AudioStatus::Ready(_)), sound: &self.engine.sound_motion, openings: &ops },
+            &Inputs { now_ms: now, scan_seq: self.engine.live.scans, movement: &mv_now, new_changes: &new_events, sound_ready: sound_on && matches!(self.engine.audio_status, AudioStatus::Ready(_)), sound: &self.engine.sound_motion, openings: &ops },
             &settings,
         );
         let who = self.current_who();
@@ -2133,6 +2171,17 @@ impl App {
         }
     }
 
+    /// House movement from the Wi-Fi: this device's own answer, plus what the linked devices' links show together.
+    /// Several devices each seeing a little can together be convincing, which is how the watched area grows.
+    fn effective_movement(&self) -> Movement {
+        if let Some(t) = &self.team_wifi {
+            if t.moving && !matches!(self.engine.movement, Movement::Moving(_)) {
+                return Movement::Moving(t.confidence.max(0.5));
+            }
+        }
+        self.engine.movement.clone()
+    }
+
     fn link_status(&self) -> link::Status {
         let wifi = match &self.engine.movement {
             Movement::Moving(_) => 2,
@@ -2169,10 +2218,23 @@ impl App {
         self.linkrt.sync(&l);
         self.linkrt.poll();
         if !self.linkrt.running() {
+            self.team_wifi = None;
             return;
         }
         let st = self.link_status();
         self.linkrt.send_status(st);
+        // share how disturbed this device's Wi-Fi links look, and combine them with the other devices'
+        self.team_wifi = None;
+        if l.share_plan {
+            if let Some(key) = link::Key::from_hex(&l.key_hex) {
+                let own = self.engine.wifi_link_readings(now_ms());
+                self.linkrt.send_wifi_links(&key, &own);
+                let (t, devices) = self.linkrt.team_wifi(&key, &own);
+                if devices >= 2 {
+                    self.team_wifi = Some(t);
+                }
+            }
+        }
         self.sync_tick();
         for a in std::mem::take(&mut self.linkrt.alerts) {
             self.add_alert_ex(ctx, "linked", &format!("{}: {}", a.name, a.summary), vec![format!("Sent by your linked device '{}' ({})", a.name, a.kind)], a.confidence, false);
@@ -2322,8 +2384,45 @@ impl App {
                 }
                 if ui.button("Forget this pairing").clicked() {
                     h.link.key_hex.clear();
+                    self.rekey_confirm = false;
                     dirty = true;
                 }
+                ui.separator();
+                ui.label(RichText::new("If a linked device is lost or stolen, or someone else saw your code").strong());
+                if !self.rekey_confirm {
+                    if ui.button("Replace the pairing code...").clicked() {
+                        self.rekey_confirm = true;
+                    }
+                } else {
+                    ui.label("This cuts off every linked device, including the lost one, because they all use the old code. Afterwards type the new code on each device you still have.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes, replace it").clicked() {
+                            h.link.key_hex = link::Key::generate().to_hex();
+                            self.linkrt.reset_peers();
+                            self.rekey_confirm = false;
+                            self.sync_note = "New pairing code made. Devices with the old code can no longer read or send anything. Type the new code on each device you still have.".into();
+                            dirty = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.rekey_confirm = false;
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.link_code_input).hint_text("new code from another device").desired_width(300.0));
+                    if ui.button("Switch to this code").clicked() {
+                        match link::Key::from_code(&self.link_code_input) {
+                            Some(k) => {
+                                h.link.key_hex = k.to_hex();
+                                self.link_code_input.clear();
+                                self.linkrt.reset_peers();
+                                self.sync_note = "Switched to the new pairing code.".into();
+                                dirty = true;
+                            }
+                            None => self.status = "That code is not right. Check it for typing mistakes.".into(),
+                        }
+                    }
+                });
             }
         }
         if let Some(e) = &self.linkrt.error {

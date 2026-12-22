@@ -1,0 +1,71 @@
+# Builds installers for Windows, macOS and Linux when a version tag such as v0.2.0 is pushed,
+# and attaches them to a GitHub release. Can also be started by hand to test the build.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build tools
+        if: matrix.name == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev pkg-config
+      - name: Test
+        run: cargo test -p link -p analysis -p home-sensor
+      - name: Build
+        run: cargo build --release -p home-awareness -p home-sensor
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Package (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          d="Home-Awareness-${{ steps.v.outputs.version }}-linux-x86_64"
+          mkdir -p "dist/$d"
+          cp target/release/home-awareness target/release/home-sensor "dist/$d/"
+          cp packaging/linux/* LICENSE docs/SENSOR.md "dist/$d/"
+          tar -C dist -czf "dist/$d.tar.gz" "$d"
+          rm -rf "dist/$d"
+      - name: Package (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          mkdir -p dist
+          packaging/macos/make-app.sh target/release/home-awareness target/release/home-sensor "${{ steps.v.outputs.version }}" dist
+          rm -rf "dist/Home Awareness.app"
+      - name: Package (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.v.outputs.version }} packaging\windows\installer.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

@@ -1856,6 +1856,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "home-sensor"
+version = "0.1.0"
+dependencies = [
+ "analysis",
+ "link",
+ "scanner",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2212,9 +2221,11 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
  "flate2",
+ "hmac",
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

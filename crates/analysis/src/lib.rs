@@ -14,6 +14,8 @@ pub mod security;
 pub mod sound;
 pub mod who;
 pub mod wifi;
+pub mod wifiteam;
+pub mod track;
 
 pub(crate) fn median(v: &mut [f32]) -> Option<f32> {
     if v.is_empty() {

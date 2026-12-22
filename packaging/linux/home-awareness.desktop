@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Home Awareness
+Comment=Watches your home without cameras, using Wi-Fi and sound
+Exec=home-awareness
+Terminal=false
+Categories=Utility;

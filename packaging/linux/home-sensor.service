@@ -1,0 +1,14 @@
+# Copy to ~/.config/systemd/user/home-sensor.service, edit the two values below, then run:
+#   systemctl --user enable --now home-sensor
+[Unit]
+Description=Home Awareness sensor
+After=network-online.target
+
+[Service]
+Environment=HOME_SENSOR_CODE=PUT-YOUR-PAIRING-CODE-HERE
+ExecStart=%h/.local/bin/home-sensor --name Sensor --peer 192.168.1.20
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
