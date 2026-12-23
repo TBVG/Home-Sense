@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod engine;
 mod plan;
 mod view3d;
@@ -6,6 +7,8 @@ mod view3d;
 use analysis::{
     aploc::{fit_aps, ApFit},
     personloc,
+    team::Verdict,
+    track::Tracker,
     who::{classify as classify_who, Features, Who},
     security::{AwayMonitor, Inputs, OpeningState, Phase},
     map::{detect_barriers, floor_loss_db, locate, Barrier, Fix},
@@ -16,7 +19,7 @@ use analysis::{
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense};
 use engine::{now_ms, AudioStatus, Engine};
 use plan::{draw_floor, draw_grid, st, Blob, PlanData, GRID_H, GRID_W};
-use storage::{new_id, now_unix, AlertLabel, AlertRecord, AppState, ApStat, Floor, House, MotionSample, ObjectKind, OpenState, Opening, OpeningKind, PlacedObject, WhoLabel, RoomScan, Sensitivity, Spot, Store, TrainingSegment, UserWall};
+use storage::{new_id, now_unix, AlertLabel, AlertRecord, AppState, LinkSettings, ApStat, Floor, House, MotionSample, ObjectKind, OpenState, Opening, OpeningKind, PlacedObject, WhoLabel, RoomScan, Sensitivity, Spot, Store, TrainingSegment, UserWall};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tool {
@@ -49,6 +52,7 @@ enum Confirm {
     DeleteHouse,
     DeleteAll,
     Remap,
+    NewCode,
 }
 
 enum Screen {
@@ -137,6 +141,12 @@ struct App {
     confirm: Option<Confirm>,
     backup_pass: String,
     derived: Derived,
+    link: LinkSettings,
+    link_saved: std::time::Instant,
+    code_input: String,
+    tracker: Tracker,
+    /// The smoothed movement estimate for a floor, refreshed every frame.
+    tracked: Option<(usize, personloc::Estimate, &'static str)>,
 }
 
 impl App {
@@ -151,6 +161,7 @@ impl App {
             new_floor_name: String::new(), new_floor_level: 0, new_house_name: String::new(), rename_buf: String::new(),
             spot_label: String::new(), selected_opening: None, confirm: None,
             backup_pass: String::new(), derived: Derived::default(),
+            link: LinkSettings::default(), link_saved: std::time::Instant::now(), code_input: String::new(), tracker: Tracker::default(), tracked: None,
         };
         app.open_store();
         app
@@ -174,10 +185,50 @@ impl App {
                     }
                 }
                 self.screen = if self.state.consent_given { Screen::Main } else { Screen::Consent };
+                match s.load_link() {
+                    Ok(l) => self.link = l,
+                    Err(e) => self.status = format!("Linked-device settings could not be read, so linking is off: {e}"),
+                }
                 self.store = Some(s);
+                self.apply_link();
             }
             Err(e) => self.screen = Screen::KeychainError(e.to_string()),
         }
+    }
+
+    fn apply_link(&mut self) {
+        let on = self.link.enabled && self.state.consent_given;
+        self.engine.set_link(on.then_some(&self.link));
+    }
+
+    fn save_link(&mut self) {
+        if let Some(s) = &self.store {
+            if let Err(e) = s.save_link(&self.link) {
+                self.status = format!("Could not save: {e}");
+            }
+        }
+    }
+
+    /// Keep what has been learned about noisy routers.
+    fn keep_link_noise(&mut self) {
+        if self.link_saved.elapsed().as_secs() < 60 {
+            return;
+        }
+        self.link_saved = std::time::Instant::now();
+        if let Some(noise) = self.engine.link_noise() {
+            if noise != self.link.noise {
+                self.link.noise = noise;
+                self.save_link();
+            }
+        }
+    }
+
+    /// Switch to another pairing code. What was learned is tied to the old code's scrambled names.
+    fn use_code(&mut self, code: String) {
+        self.link.code = code;
+        self.link.noise.clear();
+        self.save_link();
+        self.apply_link();
     }
 
     fn save(&mut self) {
@@ -210,6 +261,8 @@ impl App {
         self.engine.clear_live();
         self.engine.audio_status = AudioStatus::Off;
         self.derived = Derived::default();
+        self.tracker.reset();
+        self.tracked = None;
     }
 
     fn refresh_houses(&mut self) {
@@ -493,6 +546,8 @@ impl eframe::App for App {
         self.sync_sensing();
         self.service_capture();
         self.refresh_derived();
+        self.update_track();
+        self.keep_link_noise();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.wall_start = None;
         }
@@ -522,7 +577,7 @@ impl eframe::App for App {
                         ui.set_max_width(560.0);
                         ui.label("This app senses movement and breathing in your home using this computer's Wi-Fi radio and, optionally, its speaker and microphone.\n\n\
                                   Everyone who lives in or regularly visits the home should know about this and agree.\n\n\
-                                  Everything stays on this computer, encrypted. The app makes no network connections, has no accounts and sends no telemetry.\n\n\
+                                  Everything stays on this computer, encrypted. The app has no accounts and sends no telemetry. It uses the network only if you turn on Linked devices, which shares encrypted Wi-Fi summaries with your own devices on your home network.\n\n\
                                   Sound sensing uses ultrasound (about 18-20 kHz). It is inaudible to most adults but may bother pets such as dogs, cats and small rodents.\n\n\
                                   The Pause button stops all sensing immediately.");
                         ui.add_space(12.0);
@@ -534,6 +589,7 @@ impl eframe::App for App {
                                 let _ = s.save_state(&self.state);
                             }
                             self.screen = Screen::Main;
+                            self.apply_link();
                         }
                     });
                 });
@@ -822,7 +878,9 @@ impl App {
                 Movement::NoUnusualVariation(c) => format!("house movement (Wi-Fi): none unusual ({:.0}%)", c * 100.0),
                 Movement::Moving(c) => format!("house movement (Wi-Fi): movement somewhere in the house, location unknown ({:.0}%)", c * 100.0),
             };
+            let mv = if self.engine.team_moving { "house movement (Wi-Fi): movement somewhere in the house, seen by the linked devices".into() } else { mv };
             ui.label(RichText::new(mv).color(g));
+            ui.label(RichText::new(self.teamwork_line()).color(g));
             if let Some(e) = self.engine.events.last() {
                 ui.label(RichText::new(format!("last lasting signal change: {} access points shifted, median {:+.1} dB", e.aps, e.median_shift_db)).color(g));
             }
@@ -1101,39 +1159,57 @@ impl App {
         Some(classify_who(&self.house.as_ref()?.motion_samples, &f))
     }
 
-    /// The movement / breathing cloud for floor `fi`: a probability map built from the Wi-Fi links that are being
-    /// disturbed and the sound distance. With little evidence it falls back to a ring at the sound distance.
-    fn blob_for(&self, fi: usize) -> Option<Blob> {
-        let h = self.house.as_ref()?;
-        let fl = h.floors.get(fi)?;
+    /// Where movement is on the current floor, from the disturbed Wi-Fi links and the sound distance, smoothed
+    /// over the last few seconds. With little evidence it falls back to a ring at the sound distance.
+    fn update_track(&mut self) {
+        let fi = self.floor_idx;
+        if self.tracked.as_ref().map_or(false, |t| t.0 != fi) {
+            self.tracker.reset();
+        }
+        self.tracked = None;
+        if self.paused {
+            self.tracker.reset();
+            return;
+        }
+        let Some(fl) = self.house.as_ref().and_then(|h| h.floors.get(fi)) else { return };
         let (l, lsig) = match fl.computer {
             Some(p) => (p, 0.3),
             None => {
-                let f = self.derived.fix.as_ref().filter(|f| f.floor_index == fi)?;
+                let Some(f) = self.derived.fix.as_ref().filter(|f| f.floor_index == fi) else { return };
                 ((f.x, f.y), f.radius_m)
             }
         };
         let v = &self.engine.vitals_out;
         let wifi_moving = matches!(self.engine.movement, Movement::Moving(_));
-        let (sound_range, kind, _conf) = match &self.engine.sound_motion {
-            SoundMotion::Moving(c, r) => (Some(*r), "movement", *c),
-            _ if v.breathing.is_some() || v.heart.is_some() => (v.range_m, "periodic motion (possible breathing)", v.breathing.or(v.heart).map_or(0.1, |b| b.1)),
-            _ if wifi_moving => (None, "movement (Wi-Fi only)", 0.3),
-            _ => return None,
+        let (sound_range, kind) = match &self.engine.sound_motion {
+            SoundMotion::Moving(_, r) => (Some(*r), "movement"),
+            _ if v.breathing.is_some() || v.heart.is_some() => (v.range_m, "periodic motion (possible breathing)"),
+            _ if wifi_moving => (None, "movement (Wi-Fi only)"),
+            _ => return,
         };
-        let est = personloc::estimate(l, lsig, &self.derived.ap_fits, &self.derived.link_weights, sound_range, self.view_region())?;
+        let Some(mut est) = personloc::estimate(l, lsig, &self.derived.ap_fits, &self.derived.link_weights, sound_range, self.view_region()) else { return };
+        let Some(s) = self.tracker.update(now_ms(), &est.cells) else { return };
+        (est.cells, est.cx, est.cy, est.spread_m) = (s.cells, s.cx, s.cy, s.spread_m);
+        self.tracked = Some((fi, est, kind));
+    }
+
+    /// The movement / breathing cloud for floor `fi`.
+    fn blob_for(&self, fi: usize) -> Option<Blob> {
+        let (_, est, kind) = self.tracked.as_ref().filter(|t| t.0 == fi)?;
+        let v = &self.engine.vitals_out;
         let (who, height) = match self.current_who() {
             Some(Who::Person(c)) => (format!("likely person, {:.0}%", c * 100.0), 1.8),
             Some(Who::Pet(c)) => (format!("likely pet, {:.0}%", c * 100.0), 0.5),
             Some(Who::Other(c)) => (format!("likely something else, {:.0}%", c * 100.0), 1.0),
             _ => ("person, pet or air flow: unknown".to_string(), 1.2),
         };
-        let sources = match (est.wifi_links, sound_range.is_some()) {
+        let sound = est.ring_m.is_some() || matches!(self.engine.sound_motion, SoundMotion::Moving(..)) || v.range_m.is_some();
+        let sources = match (est.wifi_links, sound) {
             (0, _) => "sound".to_string(),
             (n, true) => format!("{n} Wi-Fi links + sound"),
             (n, false) => format!("{n} Wi-Fi links"),
         };
-        Some(Blob { x: est.cx, y: est.cy, radius_m: est.spread_m, confidence: est.quality, kind, who, height_m: height, ring: est.ring_m, cells: est.cells, sources, breathing: v.breathing, heart: v.heart })
+        Some(Blob { x: est.cx, y: est.cy, radius_m: est.spread_m, confidence: est.quality, kind: *kind, who, height_m: height, ring: est.ring_m, cells: est.cells.clone(), sources, breathing: v.breathing, heart: v.heart })
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
@@ -1252,8 +1328,8 @@ impl App {
 
         if self.show_settings {
             let mut open = true;
-            egui::Window::new("Settings").open(&mut open).default_width(480.0).show(ctx, |ui| {
-                self.settings_ui(ui);
+            egui::Window::new("Settings").open(&mut open).default_width(480.0).default_height(640.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 140.0).show(ui, |ui| self.settings_ui(ui));
             });
             self.show_settings = open;
         }
@@ -1263,6 +1339,7 @@ impl App {
                 Confirm::DeleteHouse => "Delete this house and its encryption key? This cannot be undone.",
                 Confirm::DeleteAll => "Delete ALL houses, keys and app data? This cannot be undone.",
                 Confirm::Remap => "Remove all mapped spots and sound scans from this house so you can map it again? Floors, doors and windows stay.",
+                Confirm::NewCode => "Replace the pairing code? Every device using the old code is cut off until you type the new code on it. The new code is never sent over the network.",
             };
             egui::Window::new("Are you sure?").anchor(Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label(msg);
@@ -1281,6 +1358,10 @@ impl App {
 
     fn run_confirm(&mut self, c: Confirm) {
         match c {
+            Confirm::NewCode => {
+                self.use_code(link::new_code());
+                self.status = "The pairing code was replaced. Type the new code on each device you want to keep.".into();
+            }
             Confirm::DeleteHouse => {
                 if let (Some(s), Some(h)) = (&self.store, &self.house) {
                     if let Err(e) = s.delete_house(&h.id) {
@@ -1305,6 +1386,9 @@ impl App {
                 self.house = None;
                 self.houses.clear();
                 self.state = AppState::default();
+                self.link = LinkSettings::default();
+                self.engine.set_link(None);
+                self.tracker.reset();
                 self.consent_check = false;
                 self.engine.clear_live();
                 self.screen = Screen::Consent;
@@ -1402,6 +1486,8 @@ impl App {
             self.save();
         }
         ui.separator();
+        self.link_ui(ui);
+        ui.separator();
         ui.label(RichText::new("Encrypted backup").strong());
         ui.add(egui::TextEdit::singleline(&mut self.backup_pass).password(true).hint_text("backup passphrase"));
         ui.horizontal(|ui| {
@@ -1460,13 +1546,103 @@ impl App {
         ui.label("macOS: Wi-Fi network names need Location permission; microphone needs Microphone permission.");
         ui.separator();
         ui.label(RichText::new("About and privacy").strong());
-        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. The app makes no network connections, has no accounts and no telemetry. It contains no simulated or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
+        ui.label("All data stays on this computer, encrypted (ChaCha20-Poly1305) with a per-house key in your OS keychain. There are no accounts and no telemetry. The network is used only when Linked devices is on: short encrypted Wi-Fi summaries, with router names scrambled, sent on your home network. It contains no simulated or sample data: what is shown comes from real measurements or from things you placed. Unknown values show as -- or dashed.");
         if let Some(s) = &self.store {
             ui.label(format!("Data folder: {}", s.data_dir().display()));
         }
     }
 }
 
+
+impl App {
+    fn link_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Linked devices").strong());
+        if self.store.is_none() {
+            return;
+        }
+        if ui.checkbox(&mut self.link.enabled, "Link with other devices on this home network").changed() {
+            if self.link.code.is_empty() {
+                self.link.code = link::new_code();
+            }
+            if self.link.name.is_empty() {
+                self.link.name = "Main computer".into();
+            }
+            self.save_link();
+            self.apply_link();
+        }
+        let grey = Color32::from_gray(110);
+        if !self.link.enabled {
+            ui.label(RichText::new("Other computers (home-sensor) and Android phones can help detect movement. Off: nothing is sent.").small().color(grey));
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("This device's name");
+            if ui.add(egui::TextEdit::singleline(&mut self.link.name).char_limit(32).desired_width(180.0)).lost_focus() {
+                self.save_link();
+                self.apply_link();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Pairing code");
+            ui.label(RichText::new(&self.link.code).monospace().strong());
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text(self.link.code.clone());
+            }
+        });
+        ui.label(RichText::new("Type this code on each device you want to add. Anyone who has it can read the summaries and send their own.").small().color(grey));
+        if ui.button("Replace the pairing code").clicked() {
+            self.confirm = Some(Confirm::NewCode);
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.code_input).hint_text("code replaced elsewhere? type it here").desired_width(270.0));
+            if ui.add_enabled(!self.code_input.trim().is_empty(), egui::Button::new("Switch to this code")).clicked() {
+                match link::parse_code(&self.code_input) {
+                    Some(c) => {
+                        self.code_input.clear();
+                        self.use_code(c);
+                        self.status = "Now using the new pairing code.".into();
+                    }
+                    None => self.status = "That is not a pairing code (20 letters and digits).".into(),
+                }
+            }
+        });
+        ui.label(self.teamwork_line());
+    }
+
+    fn teamwork_line(&self) -> String {
+        let text = |t: &str| format!("Wi-Fi teamwork: {t}");
+        if let Some(e) = &self.engine.link_error {
+            return text(e);
+        }
+        let Some(s) = self.engine.link_status.as_ref().filter(|_| self.link.enabled) else {
+            return text(if self.link.enabled { "starting" } else { "off (Settings > Linked devices)" });
+        };
+        if self.paused {
+            return text("paused");
+        }
+        let t = s.team;
+        let others = if s.peers.is_empty() { "no other devices heard".to_string() } else { format!("with {}", s.peers.join(", ")) };
+        let mut line = match t.verdict {
+            Verdict::Alone => format!("waiting for usable readings from two devices ({others})"),
+            Verdict::Quiet => format!("quiet, {} of {} links disturbed across {} devices ({others})", t.disturbed, t.links, t.devices),
+            Verdict::RouterFault => format!("one router is changing on every device, ignored as a router fault ({others})"),
+            Verdict::Moving => format!("MOVEMENT, {} of {} links disturbed across {} devices ({others})", t.disturbed, t.links, t.devices),
+        };
+        if s.ignored > 0 {
+            line += &format!("; ignoring {} noisy router(s)", s.ignored);
+        }
+        if s.foreign {
+            line += "; a device with a different pairing code is nearby";
+        }
+        if s.clock_skew {
+            line += "; a device's clock is off by over 2 minutes";
+        }
+        if let Some(e) = &s.send_error {
+            line += &format!("; cannot send ({e})");
+        }
+        text(&line)
+    }
+}
 
 fn fmt_time(unix: u64) -> String {
     chrono::DateTime::from_timestamp(unix as i64, 0).map_or("?".to_string(), |d| d.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string())
@@ -1628,7 +1804,11 @@ impl App {
                     _ => {}
                 }
             }
-            self.add_alert_ex(ctx, a.kind, &summary, a.evidence, a.confidence, quiet);
+            let mut evidence = a.evidence;
+            if let Some(s) = self.engine.link_status.as_ref().filter(|_| a.kind == "movement" && self.engine.team_moving) {
+                evidence.push(format!("linked devices: {} of {} Wi-Fi links disturbed across {} devices", s.team.disturbed, s.team.links, s.team.devices));
+            }
+            self.add_alert_ex(ctx, a.kind, &summary, evidence, a.confidence, quiet);
         }
     }
 

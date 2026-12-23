@@ -39,7 +39,13 @@ pub struct Engine {
     pub live: LiveStore,
     pub last_scan: Vec<Observation>,
     pub wifi_error: Option<String>,
+    /// House movement: this computer's own judgement, or the linked devices' when they see it.
     pub movement: Movement,
+    local_movement: Movement,
+    link: Option<link::Node>,
+    pub link_status: Option<link::Status>,
+    pub link_error: Option<String>,
+    pub team_moving: bool,
     change: ChangeDetector,
     pub events: Vec<ChangeEvent>,
 
@@ -97,6 +103,7 @@ impl Engine {
             rx, idle, backend,
             live: LiveStore::default(), last_scan: vec![], wifi_error: None,
             movement: Movement::Unknown("no Wi-Fi measurements yet".into()),
+            local_movement: Movement::Unknown("no Wi-Fi measurements yet".into()), link: None, link_status: None, link_error: None, team_moving: false,
             change: ChangeDetector::default(), events: vec![],
             session: None, audio_status: AudioStatus::Off, test_snrs: vec![],
             motion: MotionDetector::new(), vitals: VitalsEstimator::new(),
@@ -108,6 +115,41 @@ impl Engine {
     /// Turn Wi-Fi scanning on/off. Takes effect before the next scan.
     pub fn set_wifi_active(&mut self, on: bool) {
         self.idle.store(!on, Ordering::Relaxed);
+    }
+
+    /// Start, restart or stop linking. `None` stops it.
+    pub fn set_link(&mut self, settings: Option<&storage::LinkSettings>) {
+        // the old node must be gone before a new one can use the port
+        self.link = None;
+        self.link_status = None;
+        self.link_error = None;
+        if let Some(s) = settings {
+            match link::Node::open(&s.code, &s.name, &link::Config::from_env()) {
+                Ok(mut n) => {
+                    n.noise.counts = s.noise.iter().map(|(r, seen, alone)| (*r, (*seen, *alone))).collect();
+                    self.link = Some(n);
+                }
+                Err(e) => self.link_error = Some(format!("cannot start linking: {e}")),
+            }
+        }
+        self.combine_movement();
+    }
+
+    /// What has been learned about routers, for saving.
+    pub fn link_noise(&self) -> Option<Vec<(u64, u32, u32)>> {
+        let mut v: Vec<_> = self.link.as_ref()?.noise.counts.iter().map(|(r, (seen, alone))| (*r, *seen, *alone)).collect();
+        v.sort_unstable();
+        Some(v)
+    }
+
+    fn combine_movement(&mut self) {
+        let team = self.link_status.as_ref().map(|s| s.team).filter(|t| t.verdict == analysis::team::Verdict::Moving);
+        self.team_moving = team.is_some();
+        self.movement = match team {
+            // at least 0.5, so that Away mode treats team detection as movement
+            Some(t) => Movement::Moving(0.5 + 0.5 * t.disturbed as f32 / t.links.max(1) as f32),
+            None => self.local_movement.clone(),
+        };
     }
 
     pub fn probe_audio(&mut self) {
@@ -169,7 +211,8 @@ impl Engine {
         self.last_scan.clear();
         self.events.clear();
         self.change = ChangeDetector::default();
-        self.movement = Movement::Unknown("no Wi-Fi measurements yet".into());
+        self.local_movement = Movement::Unknown("no Wi-Fi measurements yet".into());
+        self.combine_movement();
     }
 
     pub fn begin_room_scan(&mut self) {
@@ -206,7 +249,8 @@ impl Engine {
                     self.last_scan = v;
                     self.wifi_error = None;
                     let now = now_ms();
-                    self.movement = analysis::monitor::movement(&self.live, now);
+                    self.local_movement = analysis::monitor::movement(&self.live, now);
+                    self.combine_movement();
                     if let Some(ev) = self.change.update(&self.live, now) {
                         self.events.push(ev);
                     }
@@ -216,6 +260,10 @@ impl Engine {
                     self.wifi_error = Some(e);
                 }
             }
+        }
+        if let Some(n) = &mut self.link {
+            self.link_status = Some(n.tick(&self.live, now_ms(), !self.idle.load(Ordering::Relaxed)));
+            self.combine_movement();
         }
         let mut frames = vec![];
         if let Some(s) = &self.session {

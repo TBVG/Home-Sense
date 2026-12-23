@@ -1,6 +1,10 @@
 ## What the app is
 
-It watches your home without cameras. It uses your computer's Wi-Fi and, if you want, its speaker and microphone. Everything stays on your computer.
+It watches your home without cameras. It uses your computer's Wi-Fi and, if you want, its speaker and microphone. Everything stays on your own devices.
+
+![3D map with the amber movement cloud](docs/images/movement-cloud.png)
+
+*Pictures here were taken with simulated Wi-Fi signals.*
 
 ## How it works
 
@@ -35,6 +39,19 @@ It watches your home without cameras. It uses your computer's Wi-Fi and, if you 
 - A bigger cloud means less certainty.
 - It uses Wi-Fi links and the sound distance.
 - With weak evidence, it shows a ring.
+- It is smoothed over a few seconds, so one stray guess barely moves it.
+
+**Linked devices** (off until you turn it on)
+
+- Spare computers and Android phones can help as extra sensors.
+- You pair them by typing the same code.
+- Movement counts when several Wi-Fi links are disturbed together.
+- One router changing on every device is ignored.
+- Noisy routers, like a phone hotspot, are learned and ignored.
+- You can replace the code to cut off old devices.
+- See [the sensor guide](docs/SENSOR.md).
+
+![Movement seen by three linked devices](docs/images/team-movement.png)
 
 **Person or pet?**
 
@@ -53,7 +70,8 @@ It watches your home without cameras. It uses your computer's Wi-Fi and, if you 
 **Privacy and safety**
 
 - Data is encrypted on your computer.
-- The app makes no network connections.
+- The app uses the network only for linked devices, and only on your home network.
+- Messages between devices are encrypted, and router names are scrambled.
 - There is a Pause button.
 - Pet-safe mode makes the sound quieter and shorter.
 - There is also a quiet-hours setting.
@@ -64,7 +82,16 @@ It watches your home without cameras. It uses your computer's Wi-Fi and, if you 
 - One router counts as one source.
 - Neighbours' routers add extra directions.
 - Two usable networks are enough to judge movement.
+- Linked devices need more than one router between them to report movement.
 
+
+## Installing
+
+- Windows: `HomeSense-Setup.exe`. Not yet tried on a real Windows machine.
+- Linux: `.deb`, `.AppImage` or `.tar.gz`. A system keychain is needed.
+- macOS: `.dmg` for Apple Silicon, built by the release workflow. Not yet tried on a real Mac.
+- Android sensor app: `.apk` for Android 9 or newer. Not yet tried on a phone.
+- To build installers yourself, see [packaging](packaging/README.md).
 
 ## What is to come
 

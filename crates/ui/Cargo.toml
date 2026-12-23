@@ -8,6 +8,7 @@ license.workspace = true
 scanner = { path = "../scanner" }
 audio = { path = "../audio" }
 analysis = { path = "../analysis" }
+link = { path = "../link" }
 storage = { path = "../storage" }
 eframe = "0.31"
 egui_extras = "0.31"

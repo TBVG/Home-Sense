@@ -58,6 +58,17 @@ pub struct Opening {
     pub training: Vec<TrainingSegment>,
 }
 
+/// Linked devices. Off until the user turns it on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkSettings {
+    pub enabled: bool,
+    pub code: String,
+    pub name: String,
+    /// Learned router behaviour: (scrambled router name, observations, times it changed alone).
+    #[serde(default)]
+    pub noise: Vec<(u64, u32, u32)>,
+}
+
 /// One measured echo from the sound scan (distance only; a single speaker/mic gives no direction).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Echo {

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HomeSense
+Comment=Movement sensing for your own home
+Exec=home-awareness
+Icon=home-awareness
+Terminal=false
+Categories=Utility;

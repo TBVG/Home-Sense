@@ -14,6 +14,8 @@ use std::{fs, io::Write, path::{Path, PathBuf}};
 
 const MAGIC_HOUSE: &[u8; 4] = b"HAH1";
 const MAGIC_BACKUP: &[u8; 4] = b"HAB1";
+const MAGIC_LINK: &[u8; 4] = b"HAL1";
+const LINK_KEY_ID: &str = "link";
 const KEYRING_SERVICE: &str = "home-awareness";
 
 #[derive(Debug, thiserror::Error)]
@@ -166,6 +168,31 @@ impl Store {
         write_atomic(&self.state_path(), &serde_json::to_vec(s).map_err(|e| StoreError::Format(e.to_string()))?)
     }
 
+    fn link_path(&self) -> PathBuf {
+        self.dir.join("link.bin")
+    }
+
+    /// Linked-device settings. They hold the pairing code, so they are encrypted like a house.
+    /// Missing settings give the default (linking off).
+    pub fn load_link(&self) -> Result<LinkSettings, StoreError> {
+        let bytes = match fs::read(self.link_path()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinkSettings::default()),
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.len() < 4 || &bytes[..4] != MAGIC_LINK {
+            return Err(StoreError::Format("not a link settings file".into()));
+        }
+        let key = self.keys.get(LINK_KEY_ID)?.ok_or(StoreError::Decrypt)?;
+        serde_json::from_slice(&open(&key, &bytes, 0)?).map_err(|e| StoreError::Format(e.to_string()))
+    }
+
+    pub fn save_link(&self, s: &LinkSettings) -> Result<(), StoreError> {
+        let key = self.keys.get_or_create(LINK_KEY_ID)?;
+        let json = serde_json::to_vec(s).map_err(|e| StoreError::Format(e.to_string()))?;
+        write_atomic(&self.link_path(), &seal(&key, MAGIC_LINK, &[], &json)?)
+    }
+
     /// (id, name) of every readable house.
     pub fn list_houses(&self) -> Vec<(String, String)> {
         let mut v = vec![];
@@ -228,6 +255,8 @@ impl Store {
             }
         }
         let _ = fs::remove_file(self.state_path());
+        let _ = fs::remove_file(self.link_path());
+        self.keys.delete(LINK_KEY_ID)?;
         Ok(())
     }
 
@@ -256,6 +285,33 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MemKeys(std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>);
+    impl KeyProvider for MemKeys {
+        fn get_or_create(&self, id: &str) -> Result<[u8; 32], StoreError> {
+            Ok(*self.0.lock().unwrap().entry(id.into()).or_insert([3; 32]))
+        }
+        fn get(&self, id: &str) -> Result<Option<[u8; 32]>, StoreError> {
+            Ok(self.0.lock().unwrap().get(id).copied())
+        }
+        fn delete(&self, id: &str) -> Result<(), StoreError> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn link_settings_are_encrypted_and_deleted_with_everything_else() {
+        let dir = std::env::temp_dir().join(format!("ha-link-{}", new_id()));
+        let st = Store::open_in(dir.clone(), Box::new(MemKeys(Default::default()))).unwrap();
+        assert!(!st.load_link().unwrap().enabled);
+        st.save_link(&LinkSettings { enabled: true, code: "SECRET-CODE".into(), name: "n".into(), noise: vec![(1, 2, 3)] }).unwrap();
+        assert_eq!(st.load_link().unwrap().noise, vec![(1, 2, 3)]);
+        assert!(!fs::read(dir.join("link.bin")).unwrap().windows(6).any(|w| w == b"SECRET"));
+        st.delete_all().unwrap();
+        assert!(!dir.join("link.bin").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
 
     /// MATH CHECK: seal then open returns the same bytes, and a wrong key fails.
     /// Uses arbitrary literal bytes, not app data; never touches the UI or a real store.

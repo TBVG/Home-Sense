@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "analysis"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rustfft",
  "scanner",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "audio"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "rustfft",
@@ -1840,17 +1840,27 @@ dependencies = [
 
 [[package]]
 name = "home-awareness"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "analysis",
  "audio",
  "chrono",
  "eframe",
  "egui_extras",
+ "link",
  "notify-rust",
  "rfd",
  "scanner",
  "storage",
+]
+
+[[package]]
+name = "home-sensor"
+version = "1.0.0"
+dependencies = [
+ "analysis",
+ "link",
+ "scanner",
 ]
 
 [[package]]
@@ -2202,6 +2212,18 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "link"
+version = "1.0.0"
+dependencies = [
+ "analysis",
+ "chacha20poly1305",
+ "hmac",
+ "rand 0.8.8",
+ "scanner",
+ "sha2",
 ]
 
 [[package]]
@@ -3531,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "scanner"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-core-wlan",
@@ -3868,7 +3890,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
